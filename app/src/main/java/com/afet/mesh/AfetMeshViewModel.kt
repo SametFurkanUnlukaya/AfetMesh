@@ -12,6 +12,7 @@ import com.afet.mesh.model.MeshPacket
 import com.afet.mesh.power.BatteryState
 import com.afet.mesh.power.CityChangeProposal
 import com.afet.mesh.power.UserProfile
+import com.afet.mesh.power.WhistleMode
 import com.afet.mesh.service.MeshForegroundService
 import com.afet.mesh.simulator.SimulatedFieldNode
 import com.afet.mesh.simulator.SimulatedNodeState
@@ -19,9 +20,12 @@ import com.afet.mesh.simulator.SimulatorConfig
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 /**
@@ -76,8 +80,15 @@ class AfetMeshViewModel : ViewModel() {
     private val _isTriageAlarmMuted = MutableStateFlow(false)
     val isTriageAlarmMuted: StateFlow<Boolean> = _isTriageAlarmMuted.asStateFlow()
 
-    private val _isWhistleActive = MutableStateFlow(false)
-    val isWhistleActive: StateFlow<Boolean> = _isWhistleActive.asStateFlow()
+    /** Kazazede cihazında düdüğün durumu (kapalı / elle / görevli tarafından uzaktan). */
+    val whistleMode: StateFlow<WhistleMode> = alarmController.whistleMode
+    val remoteWhistleRescuerId: StateFlow<String?> = alarmController.remoteWhistleRescuerId
+    val isWhistleActive: StateFlow<Boolean> = alarmController.whistleMode
+        .map { it != WhistleMode.OFF }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    /** Görevlinin şu an uzaktan düdük çaldırdığı hedef cihazlar. */
+    val activeBeepTargets: StateFlow<Set<String>> = meshRouter.activeBeepTargets
 
     private val _isRescuerScanning = MutableStateFlow(false)
     val isRescuerScanning: StateFlow<Boolean> = _isRescuerScanning.asStateFlow()
@@ -191,7 +202,6 @@ class AfetMeshViewModel : ViewModel() {
     fun enterRescuerMode(context: Context, gateReady: Boolean) {
         stopTriageCountdownAndAlarm()
         alarmController.stopAll()
-        _isWhistleActive.value = false
         AfetMeshContainer.setOperatingMode(OperatingMode.RESCUER)
         if (_isRescuerAuthenticated.value && gateReady && _isRescuerScanning.value) {
             try {
@@ -205,7 +215,6 @@ class AfetMeshViewModel : ViewModel() {
     fun returnToModeSelection() {
         stopTriageCountdownAndAlarm()
         alarmController.stopAll()
-        _isWhistleActive.value = false
         _isRescuerScanning.value = false
         meshRouter.stop()
         AfetMeshContainer.setOperatingMode(OperatingMode.IDLE)
@@ -296,7 +305,6 @@ class AfetMeshViewModel : ViewModel() {
             return
         }
         alarmController.stopWhistleBeacon()
-        _isWhistleActive.value = false
         _isTriageAlarmMuted.value = false
         _victimPhase.value = VictimUiPhase.EMERGENCY_TRIAGE
         _triageCountdownSeconds.value = TRIAGE_COUNTDOWN_SECONDS
@@ -326,7 +334,6 @@ class AfetMeshViewModel : ViewModel() {
     fun confirmSafeRelay() {
         stopTriageCountdownAndAlarm()
         alarmController.stopWhistleBeacon()
-        _isWhistleActive.value = false
         userPrefs.setUserStatus(MeshPacket.STATUS_SAFE_RELAY_ONLY)
         _victimPhase.value = VictimUiPhase.RELAY_SAFE
         meshRouter.start()
@@ -344,20 +351,51 @@ class AfetMeshViewModel : ViewModel() {
     fun returnToStandby() {
         stopTriageCountdownAndAlarm()
         alarmController.stopAll()
-        _isWhistleActive.value = false
         userPrefs.resetStatusSelection()
         _victimPhase.value = VictimUiPhase.STANDBY
         pushCurrentVictimPacket(MeshPacket.STATUS_SAFE_RELAY_ONLY)
     }
 
     fun toggleWhistleBeacon() {
-        val nextActive = !_isWhistleActive.value
-        _isWhistleActive.value = nextActive
-        if (nextActive) {
-            alarmController.startWhistleBeacon(viewModelScope)
+        if (alarmController.whistleMode.value == WhistleMode.REMOTE) {
+            alarmController.silenceRemoteWhistle()
+            return
+        }
+        if (alarmController.whistleMode.value == WhistleMode.OFF) {
+            // viewModelScope yerine uygulama kapsamı: ekran dönse / arka plana geçse de düdük sürer
+            alarmController.startWhistleBeacon(AfetMeshContainer.appScope)
         } else {
             alarmController.stopWhistleBeacon()
         }
+    }
+
+    // --- Görevli: Seçili Kazazedeye Uzaktan Düdük Çaldırma ---
+
+    /**
+     * Görevli radarda seçtiği [targetDeviceId] cihazına BLE üzerinden düdük başlat/durdur komutu yollar.
+     */
+    fun toggleRemoteBeep(targetDeviceId: String) {
+        val start = targetDeviceId !in meshRouter.activeBeepTargets.value
+        sendRemoteBeep(targetDeviceId, start)
+    }
+
+    fun sendRemoteBeep(targetDeviceId: String, start: Boolean) {
+        if (operatingMode.value != OperatingMode.RESCUER || !_isRescuerAuthenticated.value) return
+        val profile = userPrefs.profileFlow.value
+        val packet = MeshPacket.beepRequest(
+            rescuerDeviceId = profile.deviceId,
+            targetDeviceId = targetDeviceId,
+            start = start,
+            cityCode = meshRouter.operationCityCode.value,
+            batteryLevel = batteryController.getBatteryPercentage().toInt(),
+        )
+        meshRouter.start()
+        meshRouter.sendBeepRequest(packet)
+    }
+
+    /** Tek cihaz demosu: görevliden bu cihaza düdük isteği gelmiş gibi davran. */
+    fun simulateIncomingBeepRequest(start: Boolean) {
+        meshRouter.simulateIncomingBeepRequest(start)
     }
 
     fun toggleRescuerScanning(context: Context, gateReady: Boolean) {

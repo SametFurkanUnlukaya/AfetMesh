@@ -10,6 +10,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -27,12 +28,18 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.TrendingDown
+import androidx.compose.material.icons.automirrored.filled.TrendingFlat
+import androidx.compose.material.icons.automirrored.filled.TrendingUp
 import androidx.compose.material.icons.filled.Badge
 import androidx.compose.material.icons.filled.BatteryAlert
 import androidx.compose.material.icons.filled.BatteryFull
+import androidx.compose.material.icons.filled.Campaign
+import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FilterAlt
 import androidx.compose.material.icons.filled.Hub
@@ -64,12 +71,15 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -102,6 +112,7 @@ import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.sin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
  * Arama Kurtarma Görevlisi kurumsal kimlik doğrulama ve Operasyon Şehri seçim ekranı.
@@ -293,6 +304,8 @@ fun RescuerDashboardScreen(
     operationCityCode: Int,
     includeGuestCities: Boolean,
     filteredOutCityPacketCount: Int,
+    activeBeepTargets: Set<String>,
+    onToggleRemoteBeep: (String) -> Unit,
     onSetTopologyGraphMode: (Boolean) -> Unit,
     onChangeOperationCity: (Int) -> Unit,
     onToggleIncludeGuestCities: (Boolean) -> Unit,
@@ -303,6 +316,16 @@ fun RescuerDashboardScreen(
 ) {
     var currentTimeMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var showCityPicker by rememberSaveable { mutableStateOf(false) }
+    var selectedNodeId by rememberSaveable { mutableStateOf<String?>(null) }
+    val listState = rememberLazyListState()
+    val coroutineScope = rememberCoroutineScope()
+
+    // Seçili düğüm listeden tamamen düşerse seçimi temizle
+    LaunchedEffect(discoveredNodes, selectedNodeId) {
+        if (selectedNodeId != null && discoveredNodes.none { it.deviceId == selectedNodeId }) {
+            selectedNodeId = null
+        }
+    }
 
     LaunchedEffect(Unit) {
         while (true) {
@@ -330,6 +353,7 @@ fun RescuerDashboardScreen(
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
+        state = listState,
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -357,6 +381,12 @@ fun RescuerDashboardScreen(
                 isTopologyGraphMode = isTopologyGraphMode,
                 isRadarActive = isScanning || discoveredNodes.isNotEmpty(),
                 operationCityCode = operationCityCode,
+                selectedNodeId = selectedNodeId,
+                beepingNodeIds = activeBeepTargets,
+                onSelectNode = { tappedId ->
+                    selectedNodeId = if (selectedNodeId == tappedId) null else tappedId
+                },
+                onToggleRemoteBeep = onToggleRemoteBeep,
                 onSetTopologyGraphMode = onSetTopologyGraphMode,
             )
         }
@@ -423,6 +453,14 @@ fun RescuerDashboardScreen(
                     node = node,
                     operationCityCode = operationCityCode,
                     currentTimeMs = currentTimeMs,
+                    isSelected = node.deviceId == selectedNodeId,
+                    isBeeping = node.deviceId in activeBeepTargets,
+                    onSelect = {
+                        // Karttan seçilen düğümü radarda göster ve radar kartına kaydır
+                        selectedNodeId = node.deviceId
+                        coroutineScope.launch { listState.animateScrollToItem(1) }
+                    },
+                    onToggleBeep = { onToggleRemoteBeep(node.deviceId) },
                 )
             }
         }
@@ -614,15 +652,14 @@ private fun RescuerRadarCard(
     isTopologyGraphMode: Boolean,
     isRadarActive: Boolean,
     operationCityCode: Int,
+    selectedNodeId: String?,
+    beepingNodeIds: Set<String>,
+    onSelectNode: (String) -> Unit,
+    onToggleRemoteBeep: (String) -> Unit,
     onSetTopologyGraphMode: (Boolean) -> Unit,
 ) {
-    var selectedNodeId by rememberSaveable { mutableStateOf<String?>(null) }
-
     val selectedNode = remember(selectedNodeId, nodes) {
         nodes.firstOrNull { it.deviceId == selectedNodeId }
-    }
-    if (selectedNodeId != null && selectedNode == null) {
-        selectedNodeId = null
     }
 
     Card(
@@ -715,16 +752,38 @@ private fun RescuerRadarCard(
                     nodes = nodes,
                     edges = edges,
                     selectedNodeId = selectedNodeId,
+                    beepingNodeIds = beepingNodeIds,
                     operationCityCode = operationCityCode,
-                    onSelectNode = { tappedId ->
-                        selectedNodeId = if (selectedNodeId == tappedId) null else tappedId
-                    },
+                    onSelectNode = onSelectNode,
                 )
             } else {
                 ClassicDistanceRadarCanvas(
                     nodes = nodes,
                     isRadarActive = isRadarActive,
+                    selectedNodeId = selectedNodeId,
+                    beepingNodeIds = beepingNodeIds,
+                    onSelectNode = onSelectNode,
                 )
+            }
+
+            if (selectedNode == null && nodes.isNotEmpty()) {
+                Text(
+                    text = "İpucu: Bir düğüme dokunarak yön bulma ve uzaktan düdük panelini açın.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AfetColors.TextSecondary,
+                    textAlign = TextAlign.Center,
+                )
+            }
+
+            AnimatedVisibility(visible = selectedNode != null) {
+                selectedNode?.let { node ->
+                    TargetHomingPanel(
+                        node = node,
+                        isBeeping = node.deviceId in beepingNodeIds,
+                        onToggleBeep = { onToggleRemoteBeep(node.deviceId) },
+                        onClose = { onSelectNode(node.deviceId) },
+                    )
+                }
             }
         }
     }
@@ -737,6 +796,7 @@ private fun TopologyGraphView(
     nodes: List<DiscoveredNode>,
     edges: List<MeshEdge>,
     selectedNodeId: String?,
+    beepingNodeIds: Set<String>,
     operationCityCode: Int,
     onSelectNode: (String) -> Unit,
 ) {
@@ -938,6 +998,11 @@ private fun TopologyGraphView(
                     )
                 }
 
+                // Uzaktan düdük çalan düğümde amber ses dalgası halkaları
+                if (id in beepingNodeIds) {
+                    drawBeepWaves(center = screenPos, baseRadius = baseRadius, pulseFactor = pulseFactor)
+                }
+
                 if (isHighlightedNode) {
                     drawCircle(
                         color = if (isSelected) Color.White else AfetColors.WarningAmber,
@@ -1009,7 +1074,7 @@ private fun TopologyGraphView(
         RadarLegendDot(color = Color(0xFF475569), label = "Kopan / Bayat")
     }
 
-    // Düğüme dokunulduğunda açılan kısa durum & bağlantı yolu kartı
+    // Düğüme dokunulduğunda açılan bağlantı yolu & tıbbi etiket kartı (yön bulma paneli radar kartında)
     AnimatedVisibility(visible = selectedNode != null) {
         selectedNode?.let { node ->
             val pathLabels = highlightedPath.map { id ->
@@ -1024,54 +1089,6 @@ private fun TopologyGraphView(
                     modifier = Modifier.padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                text = node.deviceId,
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Black,
-                                color = Color.White,
-                            )
-                            Surface(
-                                color = if (node.isTrapped) AfetColors.EmergencyRed else AfetColors.SafeEmeraldDark,
-                                shape = MaterialTheme.shapes.small,
-                            ) {
-                                Text(
-                                    text = if (node.isTrapped) "ENKAZDA" else "KÖPRÜ",
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color.White,
-                                )
-                            }
-                            Text(
-                                text = "${node.bloodType.toDisplayLabel()} • Pil %${node.batteryLevel}" +
-                                    if (node.isCriticalBattery) " (Bencil Mod)" else "",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (node.isCriticalBattery) AfetColors.EmergencyOrange else AfetColors.TextPrimary,
-                            )
-                        }
-                        IconButton(
-                            onClick = { onSelectNode(node.deviceId) },
-                            modifier = Modifier.size(24.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Close,
-                                contentDescription = "Seçimi Kapat",
-                                tint = AfetColors.TextSecondary,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        }
-                    }
-
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1130,6 +1147,9 @@ private fun TopologyGraphView(
 private fun ClassicDistanceRadarCanvas(
     nodes: List<DiscoveredNode>,
     isRadarActive: Boolean,
+    selectedNodeId: String?,
+    beepingNodeIds: Set<String>,
+    onSelectNode: (String) -> Unit,
 ) {
     val infiniteTransition = rememberInfiniteTransition(label = "radarSweep")
     val sweepAngle by infiniteTransition.animateFloat(
@@ -1152,6 +1172,7 @@ private fun ClassicDistanceRadarCanvas(
     )
 
     val textMeasurer = rememberTextMeasurer()
+    val density = LocalDensity.current
 
     Box(
         modifier = Modifier
@@ -1159,7 +1180,26 @@ private fun ClassicDistanceRadarCanvas(
             .height(230.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Canvas(modifier = Modifier.size(220.dp)) {
+        Canvas(
+            modifier = Modifier
+                .size(220.dp)
+                .pointerInput(nodes) {
+                    val hitRadiusPx = with(density) { 24.dp.toPx() }
+                    val paddingPx = with(density) { 8.dp.toPx() }
+                    detectTapGestures { tap ->
+                        val center = Offset(size.width / 2f, size.height / 2f)
+                        val maxRadius = minOf(size.width, size.height) / 2f - paddingPx
+                        val closest = nodes
+                            .map { node ->
+                                val pos = radarBlipPosition(node, center, maxRadius)
+                                node to hypot(tap.x - pos.x, tap.y - pos.y)
+                            }
+                            .filter { it.second <= hitRadiusPx }
+                            .minByOrNull { it.second }
+                        closest?.let { onSelectNode(it.first.deviceId) }
+                    }
+                },
+        ) {
             val center = Offset(size.width / 2f, size.height / 2f)
             val maxRadius = size.minDimension / 2f - 8.dp.toPx()
 
@@ -1225,14 +1265,20 @@ private fun ClassicDistanceRadarCanvas(
             )
 
             nodes.forEach { node ->
-                val normalizedDist = ((-node.rssi - 45).coerceIn(0, 55) / 55f)
-                val radialDist = maxRadius * (0.18f + normalizedDist * 0.72f)
-                val angleDeg = ((node.deviceId.hashCode() and 0x7FFFFFFF) % 360).toDouble()
-                val angleRad = angleDeg * PI / 180.0
-                val blipPos = Offset(
-                    x = center.x + (radialDist * cos(angleRad)).toFloat(),
-                    y = center.y + (radialDist * sin(angleRad)).toFloat(),
-                )
+                val blipPos = radarBlipPosition(node, center, maxRadius)
+                val blipBaseRadius = if (node.isTrapped) 6.5.dp.toPx() else 5.dp.toPx()
+
+                if (node.deviceId in beepingNodeIds) {
+                    drawBeepWaves(center = blipPos, baseRadius = blipBaseRadius, pulseFactor = pulseRadiusFactor)
+                }
+                if (node.deviceId == selectedNodeId) {
+                    drawCircle(
+                        color = Color.White,
+                        radius = blipBaseRadius + 4.dp.toPx(),
+                        center = blipPos,
+                        style = Stroke(width = 2.dp.toPx()),
+                    )
+                }
 
                 val blipColor = when {
                     node.isStale -> Color(0xFF64748B)
@@ -1250,7 +1296,7 @@ private fun ClassicDistanceRadarCanvas(
 
                 drawCircle(
                     color = blipColor,
-                    radius = if (node.isTrapped) 6.5.dp.toPx() else 5.dp.toPx(),
+                    radius = blipBaseRadius,
                     center = blipPos,
                 )
 
@@ -1280,6 +1326,35 @@ private fun ClassicDistanceRadarCanvas(
         RadarLegendDot(color = AfetColors.EmergencyRed, label = "Enkazda")
         RadarLegendDot(color = AfetColors.RescuerCyan, label = "Köprü")
         RadarLegendDot(color = Color(0xFF64748B), label = "Sinyal Kayıp")
+        RadarLegendDot(color = AfetColors.WarningAmber, label = "Düdük Çalıyor")
+    }
+}
+
+/** Klasik radarda bir düğümün ekran konumu (çizim ve dokunma tespiti aynı formülü kullanır). */
+private fun radarBlipPosition(node: DiscoveredNode, center: Offset, maxRadius: Float): Offset {
+    val normalizedDist = ((-node.rssi - 45).coerceIn(0, 55) / 55f)
+    val radialDist = maxRadius * (0.18f + normalizedDist * 0.72f)
+    val angleDeg = ((node.deviceId.hashCode() and 0x7FFFFFFF) % 360).toDouble()
+    val angleRad = angleDeg * PI / 180.0
+    return Offset(
+        x = center.x + (radialDist * cos(angleRad)).toFloat(),
+        y = center.y + (radialDist * sin(angleRad)).toFloat(),
+    )
+}
+
+/** Uzaktan düdük çalan düğümün etrafına iç içe amber "ses dalgası" halkaları çizer. */
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawBeepWaves(
+    center: Offset,
+    baseRadius: Float,
+    pulseFactor: Float,
+) {
+    listOf(1.6f, 2.3f).forEachIndexed { index, factor ->
+        drawCircle(
+            color = AfetColors.WarningAmber.copy(alpha = if (index == 0) 0.85f else 0.45f),
+            radius = baseRadius * factor * (0.85f + (pulseFactor - 1f) * 0.35f),
+            center = center,
+            style = Stroke(width = 2.dp.toPx()),
+        )
     }
 }
 
@@ -1306,11 +1381,17 @@ private fun TriageNodeCard(
     node: DiscoveredNode,
     operationCityCode: Int,
     currentTimeMs: Long,
+    isSelected: Boolean,
+    isBeeping: Boolean,
+    onSelect: () -> Unit,
+    onToggleBeep: () -> Unit,
 ) {
     val isTopUrgency = !node.isStale &&
         node.isTrapped &&
         (node.isCriticalBattery || node.hasCriticalMedicalCondition)
     val borderColor = when {
+        isSelected -> Color.White
+        isBeeping -> AfetColors.WarningAmber
         node.isStale -> AfetColors.OutlineSubtle
         isTopUrgency -> AfetColors.EmergencyRed
         node.isTrapped -> AfetColors.EmergencyRed.copy(alpha = 0.65f)
@@ -1321,11 +1402,13 @@ private fun TriageNodeCard(
     val isGuest = node.isGuestFor(operationCityCode)
 
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onSelect),
         colors = CardDefaults.cardColors(
             containerColor = if (isTopUrgency) Color(0xFF240D10) else AfetColors.SurfaceCard,
         ),
-        border = BorderStroke(if (isTopUrgency) 2.dp else 1.dp, borderColor),
+        border = BorderStroke(if (isTopUrgency || isSelected || isBeeping) 2.dp else 1.dp, borderColor),
     ) {
         Column(
             modifier = Modifier
@@ -1490,17 +1573,247 @@ private fun TriageNodeCard(
                 )
             }
 
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = if (node.isStale) {
+                        "Sinyal Zayıf/Kayıp ($secondsAgo sn önce)"
+                    } else {
+                        "Canlı • $secondsAgo sn önce"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = if (node.isStale) FontWeight.Normal else FontWeight.SemiBold,
+                    color = if (node.isStale) AfetColors.TextSecondary else AfetColors.SafeEmerald,
+                    modifier = Modifier.weight(1f),
+                )
+                OutlinedButton(
+                    onClick = onToggleBeep,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    border = BorderStroke(1.dp, AfetColors.WarningAmber),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = if (isBeeping) AfetColors.WarningAmber else Color.Transparent,
+                        contentColor = if (isBeeping) AfetColors.OledBlack else AfetColors.WarningAmber,
+                    ),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Campaign,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = if (isBeeping) "Durdur" else "Düdük",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Görevlinin radarda seçtiği hedef cihaza yaklaşırken kullandığı "sıcak-soğuk" yön bulma paneli.
+ * Sinyal gücü çubuğu, eğilim (yaklaşıyor/uzaklaşıyor) ve uzaktan düdük butonu içerir.
+ */
+@Composable
+private fun TargetHomingPanel(
+    node: DiscoveredNode,
+    isBeeping: Boolean,
+    onToggleBeep: () -> Unit,
+    onClose: () -> Unit,
+) {
+    // Hedef değişince geçmişi sıfırla; her yeni ölçümde son 8 RSSI değerini tut
+    val rssiHistory = remember(node.deviceId) { mutableStateListOf<Int>() }
+    LaunchedEffect(node.deviceId, node.lastSeenTimestampMs) {
+        rssiHistory.add(node.rssi)
+        while (rssiHistory.size > 8) rssiHistory.removeAt(0)
+    }
+    val trend = rssiTrend(rssiHistory)
+    val strength = ((node.rssi + 100).coerceIn(0, 60) / 60f)
+    val isRelayed = node.hopCount > 0
+
+    val transition = rememberInfiniteTransition(label = "homingPulse")
+    val beepAlpha by transition.animateFloat(
+        initialValue = 0.55f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 450),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "homingBeepAlpha",
+    )
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = AfetColors.SurfaceElevated),
+        border = BorderStroke(1.5.dp, if (isBeeping) AfetColors.WarningAmber else AfetColors.RescuerCyan),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = Icons.Default.MyLocation,
+                    contentDescription = null,
+                    tint = AfetColors.RescuerCyan,
+                    modifier = Modifier.size(20.dp),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "HEDEF: ${node.deviceId}",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Black,
+                        color = Color.White,
+                    )
+                    Text(
+                        text = (if (node.isTrapped) "Enkazda" else "Köprü") +
+                            " • ${node.bloodType.toDisplayLabel()} • Pil %${node.batteryLevel} • ${node.hopLabel}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = AfetColors.TextSecondary,
+                    )
+                }
+                IconButton(onClick = onClose, modifier = Modifier.size(28.dp)) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Hedefi Kapat",
+                        tint = AfetColors.TextSecondary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+
+            // Sinyal gücü çubuğu (10 segment, kırmızı → yeşil)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                val filled = (strength * 10).toInt().coerceIn(if (node.isStale) 0 else 1, 10)
+                repeat(10) { index ->
+                    val segmentColor = when {
+                        index >= filled -> AfetColors.OutlineSubtle
+                        index < 3 -> AfetColors.EmergencyRed
+                        index < 6 -> AfetColors.WarningAmber
+                        else -> AfetColors.SafeEmerald
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(14.dp + (index * 1.5).dp)
+                            .background(segmentColor, MaterialTheme.shapes.extraSmall),
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column {
+                    Text(
+                        text = node.distanceLabel,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Black,
+                        color = AfetColors.RescuerCyan,
+                    )
+                    Text(
+                        text = "${node.rssi} dBm",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AfetColors.TextSecondary,
+                    )
+                }
+                val (trendIcon, trendText, trendColor) = when (trend) {
+                    RssiTrend.APPROACHING -> Triple(Icons.AutoMirrored.Filled.TrendingUp, "YAKLAŞIYORSUNUZ", AfetColors.SafeEmerald)
+                    RssiTrend.MOVING_AWAY -> Triple(Icons.AutoMirrored.Filled.TrendingDown, "UZAKLAŞIYORSUNUZ", AfetColors.EmergencyRed)
+                    RssiTrend.STEADY -> Triple(Icons.AutoMirrored.Filled.TrendingFlat, "SABİT", AfetColors.TextSecondary)
+                    RssiTrend.UNKNOWN -> Triple(Icons.AutoMirrored.Filled.TrendingFlat, "ÖLÇÜLÜYOR…", AfetColors.TextSecondary)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(trendIcon, contentDescription = null, tint = trendColor, modifier = Modifier.size(22.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = trendText,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Black,
+                        color = trendColor,
+                    )
+                }
+            }
+
+            if (node.isCriticalBattery) {
+                Text(
+                    text = "Uyarı: Bu cihazın pili %${node.batteryLevel} (Bencil Mod). Pil tasarrufu için Bluetooth taraması " +
+                        "kapalı olduğundan uzaktan düdük isteğini duyamayabilir. Kazazedenin kendi düdük butonuna güvenin.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AfetColors.EmergencyOrange,
+                )
+            }
+
+            if (isRelayed) {
+                Text(
+                    text = "Not: Bu sinyal ${node.hopCount} köprü üzerinden geliyor; mesafe köprü cihaza göredir. " +
+                        "Yaklaştıkça doğrudan sinyal alındığında ölçüm hedefin kendisini gösterir.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AfetColors.WarningAmber,
+                )
+            }
+
+            Button(
+                onClick = onToggleBeep,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(56.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (isBeeping) AfetColors.WarningAmber else AfetColors.RescuerCyan,
+                    contentColor = AfetColors.OledBlack,
+                ),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Campaign,
+                    contentDescription = null,
+                    modifier = if (isBeeping) Modifier.alpha(beepAlpha) else Modifier,
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = if (isBeeping) "DÜDÜĞÜ DURDUR" else "HEDEFTE DÜDÜK ÇALDIR",
+                    fontWeight = FontWeight.ExtraBold,
+                )
+            }
             Text(
-                text = if (node.isStale) {
-                    "Sinyal Zayıf/Kayıp ($secondsAgo sn önce)"
+                text = if (isBeeping) {
+                    "İstek yayınlanıyor: ${node.deviceId} yüksek sesle ötüyor. Sesi dinleyerek yaklaşın (en fazla 2 dk)."
                 } else {
-                    "Canlı • $secondsAgo sn önce"
+                    "Hedef cihaz BLE ile uyarılır ve ~20 sn yüksek sesle öter; durdurana kadar istek yenilenir."
                 },
                 style = MaterialTheme.typography.labelSmall,
-                fontWeight = if (node.isStale) FontWeight.Normal else FontWeight.SemiBold,
-                color = if (node.isStale) AfetColors.TextSecondary else AfetColors.SafeEmerald,
+                color = if (isBeeping) AfetColors.WarningAmber else AfetColors.TextSecondary,
             )
         }
+    }
+}
+
+private enum class RssiTrend { APPROACHING, MOVING_AWAY, STEADY, UNKNOWN }
+
+/** Son ölçümlerin ilk yarısı ile ikinci yarısının ortalamasını karşılaştırarak eğilim çıkarır. */
+private fun rssiTrend(history: List<Int>): RssiTrend {
+    if (history.size < 4) return RssiTrend.UNKNOWN
+    val half = history.size / 2
+    val older = history.subList(0, half).average()
+    val newer = history.subList(half, history.size).average()
+    val delta = newer - older
+    return when {
+        delta >= 3.0 -> RssiTrend.APPROACHING
+        delta <= -3.0 -> RssiTrend.MOVING_AWAY
+        else -> RssiTrend.STEADY
     }
 }
 

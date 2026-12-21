@@ -121,6 +121,7 @@ fun SimulationControlDialog(
     onRemoveNode: (String) -> Unit,
     onSimulateWakeUpForCity: (Int) -> Unit,
     onSimulatedBatteryChange: (Int?) -> Unit,
+    onSimulateIncomingBeep: (Boolean) -> Unit,
     onTriggerCityChangePopup: (Int) -> Unit,
     onOpenRescuerRadar: () -> Unit,
     onDismiss: () -> Unit,
@@ -234,6 +235,10 @@ fun SimulationControlDialog(
                             }
                         },
                         onSimulatedBatteryChange = onSimulatedBatteryChange,
+                        onSimulateIncomingBeep = { start ->
+                            onSimulateIncomingBeep(start)
+                            if (start) onDismiss()
+                        },
                         onTriggerCityChangePopup = { targetCity ->
                             onTriggerCityChangePopup(targetCity)
                             onDismiss()
@@ -768,6 +773,7 @@ private fun LocalDeviceTestsTab(
     filteredOutCityPacketCount: Int,
     onSimulateWakeUpForCity: (Int) -> Unit,
     onSimulatedBatteryChange: (Int?) -> Unit,
+    onSimulateIncomingBeep: (Boolean) -> Unit,
     onTriggerCityChangePopup: (Int) -> Unit,
 ) {
     val neighborCityCode = if (registeredCityCode == 61) 25 else 61
@@ -838,6 +844,49 @@ private fun LocalDeviceTestsTab(
                         modifier = Modifier.weight(1f),
                     ) {
                         Text("Ulusal (00)")
+                    }
+                }
+            }
+        }
+
+        // 1b. Uzaktan Düdük (BEEP_REQUEST) Testi
+        Card(
+            colors = CardDefaults.cardColors(containerColor = AfetColors.SurfaceCard),
+            border = BorderStroke(1.dp, AfetColors.WarningAmber.copy(alpha = 0.6f)),
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "Görevliden Uzaktan Düdük İsteği",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = "Görevli radarda bu cihazı seçip 'Düdük Çaldır' demiş gibi BEEP_REQUEST paketi enjekte eder. Cihaz 20 sn yüksek sesle öter.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AfetColors.TextSecondary,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(
+                        onClick = { onSimulateIncomingBeep(true) },
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AfetColors.WarningAmber,
+                            contentColor = AfetColors.OledBlack,
+                        ),
+                    ) {
+                        Text("Düdük İsteği Gönder", fontWeight = FontWeight.Bold)
+                    }
+                    OutlinedButton(
+                        onClick = { onSimulateIncomingBeep(false) },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("Durdurma İsteği")
                     }
                 }
             }

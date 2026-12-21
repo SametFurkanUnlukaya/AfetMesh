@@ -28,6 +28,7 @@ import com.afet.mesh.OperatingMode
 import com.afet.mesh.R
 import com.afet.mesh.ble.BleEngineState
 import com.afet.mesh.model.MeshPacket
+import com.afet.mesh.power.WhistleMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -45,6 +46,7 @@ class MeshForegroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var coordinatorJob: Job? = null
     private var wakeUpCollectorJob: Job? = null
+    private var remoteWhistleCollectorJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -105,6 +107,7 @@ class MeshForegroundService : Service() {
     override fun onDestroy() {
         coordinatorJob?.cancel()
         wakeUpCollectorJob?.cancel()
+        remoteWhistleCollectorJob?.cancel()
         AfetMeshContainer.meshRouter.stop()
         AfetMeshContainer.batteryController.stopMonitoring()
         releaseWakeLock()
@@ -181,6 +184,59 @@ class MeshForegroundService : Service() {
                     triggerWakeUpAlert(wakeUpPacket)
                 }
             }
+        }
+
+        startRemoteWhistleNotifications()
+    }
+
+    private fun startRemoteWhistleNotifications() {
+        val alarmController = AfetMeshContainer.alarmController
+        remoteWhistleCollectorJob?.cancel()
+        remoteWhistleCollectorJob = serviceScope.launch {
+            combine(
+                alarmController.whistleMode,
+                alarmController.remoteWhistleRescuerId,
+            ) { mode, rescuerId -> mode to rescuerId }
+                .collect { (mode, rescuerId) ->
+                    if (mode == WhistleMode.REMOTE) {
+                        showRemoteWhistleNotification(rescuerId ?: "AFAD")
+                    } else {
+                        cancelNotificationSafely(NOTIFICATION_ID_REMOTE_WHISTLE)
+                    }
+                }
+        }
+    }
+
+    private fun showRemoteWhistleNotification(rescuerId: String) {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            REQUEST_CODE_REMOTE_WHISTLE,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notification = NotificationCompat.Builder(this, CHANNEL_ID_WAKE_UP_ALERT)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle("Kurtarma ekibi yakınınızda!")
+            .setContentText("Görevli $rescuerId telefonunuzu çaldırıyor. Sesin yerini bulmalarına yardımcı olun.")
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setOnlyAlertOnce(true)
+            .setSilent(true) // Ses zaten düdük olarak çalıyor
+            .setContentIntent(pendingIntent)
+            .build()
+        postNotificationIfPermitted(NOTIFICATION_ID_REMOTE_WHISTLE, notification)
+    }
+
+    private fun cancelNotificationSafely(notificationId: Int) {
+        try {
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            manager.cancel(notificationId)
+        } catch (_: Exception) {
+            // Yoksay
         }
     }
 
@@ -414,9 +470,11 @@ class MeshForegroundService : Service() {
 
         private const val NOTIFICATION_ID_MESH = 1001
         private const val NOTIFICATION_ID_WAKE_UP_ALERT = 1002
+        private const val NOTIFICATION_ID_REMOTE_WHISTLE = 1003
 
         private const val REQUEST_CODE_OPEN_APP = 10
         private const val REQUEST_CODE_WAKE_UP_ALERT = 11
+        private const val REQUEST_CODE_REMOTE_WHISTLE = 12
 
         fun startVictimMode(context: Context) {
             val intent = Intent(context, MeshForegroundService::class.java).apply {

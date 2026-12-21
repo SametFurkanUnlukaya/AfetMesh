@@ -15,6 +15,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 
 /**
  * Uygulama genelindeki çalışma modunu temsil eder.
@@ -90,7 +91,25 @@ object AfetMeshContainer {
                 meshRouter = meshRouter,
                 scope = appScope,
             )
+            startRemoteBeepListener()
             initialized = true
+        }
+    }
+
+    /**
+     * Görevliden gelen uzaktan düdük komutlarını uygulama genelinde dinler.
+     * UI açık olmasa da (ön plan servisi çalışırken) düdük çalabilsin diye ViewModel yerine burada tutulur.
+     */
+    private fun startRemoteBeepListener() {
+        appScope.launch {
+            meshRouter.beepEvents.collect { command ->
+                if (_operatingMode.value == OperatingMode.RESCUER) return@collect
+                if (command.start) {
+                    alarmController.startRemoteWhistle(appScope, command.rescuerDeviceId)
+                } else {
+                    alarmController.stopRemoteWhistle()
+                }
+            }
         }
     }
 

@@ -70,6 +70,13 @@ enum class MedicalCondition(val bitIndex: Int, val label: String) {
  * - `[11..14]` : [firstHopRelayId] (kaynağı ilk yakalayan ara cihazın 4 karakterli US-ASCII ID'si, hop 0 iken "NONE")
  * - `[15]`     : [firstHopRssi] (signed 1 byte: -127..-1 dBm arası RSSI; hop 0 iken 0)
  * - `[16..19]` : [lastHopRelayId] (paketi en son ileten ara cihazın 4 karakterli US-ASCII ID'si, hop 0 iken "NONE")
+ *
+ * `BEEP_REQUEST (0x03)` paketlerinde bazı alanların anlamı değişir:
+ * - `[1..4]`   : İsteği gönderen görevlinin cihaz ID'si
+ * - `[5]`      : Komut (1 = düdüğü başlat, 0 = düdüğü durdur)
+ * - `[11..14]` : [targetDeviceId] — düdük çalması istenen hedef kazazede cihazı
+ * - `[15]`     : Kullanılmaz (0)
+ * Aktarım sırasında `[11..15]` asla ezilmez; yalnızca `hopCount` ve `lastHopRelayId` güncellenir.
  */
 data class MeshPacket(
     val packetType: Byte,
@@ -85,8 +92,12 @@ data class MeshPacket(
     val lastHopRelayId: String = NO_RELAY_ID,
 ) {
     init {
-        require(packetType == PACKET_TYPE_WAKE_UP || packetType == PACKET_TYPE_VICTIM_DATA) {
-            "Geçersiz packetType: $packetType. Beklenen: $PACKET_TYPE_WAKE_UP veya $PACKET_TYPE_VICTIM_DATA"
+        require(
+            packetType == PACKET_TYPE_WAKE_UP ||
+                packetType == PACKET_TYPE_VICTIM_DATA ||
+                packetType == PACKET_TYPE_BEEP_REQUEST,
+        ) {
+            "Geçersiz packetType: $packetType. Beklenen: $PACKET_TYPE_WAKE_UP, $PACKET_TYPE_VICTIM_DATA veya $PACKET_TYPE_BEEP_REQUEST"
         }
         require(isValidAsciiId(deviceId)) {
             "deviceId tam olarak $DEVICE_ID_LENGTH adet yazdırılabilir ASCII karakter olmalıdır: '$deviceId'"
@@ -132,6 +143,17 @@ data class MeshPacket(
     val isTrapped: Boolean
         get() = status == STATUS_TRAPPED_NEED_HELP
 
+    val isBeepRequest: Boolean
+        get() = packetType == PACKET_TYPE_BEEP_REQUEST
+
+    /** BEEP_REQUEST paketinde düdük çalması istenen hedef cihaz ID'si; diğer paketlerde `null`. */
+    val targetDeviceId: String?
+        get() = if (isBeepRequest) firstHopRelayId else null
+
+    /** BEEP_REQUEST paketinde `true` = düdüğü başlat, `false` = durdur. */
+    val isBeepStart: Boolean
+        get() = isBeepRequest && status == BEEP_COMMAND_START
+
     val medicalConditions: Set<MedicalCondition>
         get() = MedicalCondition.decodeFlags(medicalFlags)
 
@@ -154,6 +176,13 @@ data class MeshPacket(
     fun nextHop(relayDeviceId: String, measuredRssi: Int): MeshPacket? {
         if (hopCount >= MAX_HOP_COUNT) return null
         val nextHopCount = (hopCount + 1).toByte()
+        if (isBeepRequest) {
+            // Hedef ID [11..14] alanında taşındığı için ilk-sekme alanları ezilmez
+            return copy(
+                hopCount = nextHopCount,
+                lastHopRelayId = relayDeviceId,
+            )
+        }
         return if (hopCount == 0.toByte()) {
             copy(
                 hopCount = nextHopCount,
@@ -214,12 +243,40 @@ data class MeshPacket(
 
         const val PACKET_TYPE_WAKE_UP: Byte = 0x01
         const val PACKET_TYPE_VICTIM_DATA: Byte = 0x02
+        const val PACKET_TYPE_BEEP_REQUEST: Byte = 0x03
+
+        const val BEEP_COMMAND_STOP: Byte = 0x00
+        const val BEEP_COMMAND_START: Byte = 0x01
 
         const val STATUS_SAFE_RELAY_ONLY: Byte = 0x00
         const val STATUS_TRAPPED_NEED_HELP: Byte = 0x01
 
         private fun isValidAsciiId(value: String): Boolean =
             value.length == DEVICE_ID_LENGTH && value.all { it.code in 0x20..0x7E }
+
+        /**
+         * Görevlinin seçtiği [targetDeviceId] cihazında uzaktan düdük başlatan/durduran
+         * `BEEP_REQUEST` paketi oluşturur.
+         */
+        fun beepRequest(
+            rescuerDeviceId: String,
+            targetDeviceId: String,
+            start: Boolean,
+            cityCode: Int,
+            batteryLevel: Int,
+        ): MeshPacket = MeshPacket(
+            packetType = PACKET_TYPE_BEEP_REQUEST,
+            deviceId = rescuerDeviceId,
+            status = if (start) BEEP_COMMAND_START else BEEP_COMMAND_STOP,
+            batteryLevel = batteryLevel.coerceIn(0, 100).toByte(),
+            bloodType = 0,
+            hopCount = 0,
+            cityCode = cityCode,
+            medicalFlags = 0,
+            firstHopRelayId = targetDeviceId,
+            firstHopRssi = 0,
+            lastHopRelayId = NO_RELAY_ID,
+        )
 
         /**
          * BLE üzerinden alınan [bytes] dizisini doğrular ve [MeshPacket] nesnesine çözer.

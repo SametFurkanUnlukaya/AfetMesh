@@ -130,6 +130,9 @@ private fun AfetMeshRoot(
     val countdownSeconds by viewModel.triageCountdownSeconds.collectAsStateWithLifecycle()
     val isAlarmMuted by viewModel.isTriageAlarmMuted.collectAsStateWithLifecycle()
     val isWhistleActive by viewModel.isWhistleActive.collectAsStateWithLifecycle()
+    val whistleMode by viewModel.whistleMode.collectAsStateWithLifecycle()
+    val remoteWhistleRescuerId by viewModel.remoteWhistleRescuerId.collectAsStateWithLifecycle()
+    val activeBeepTargets by viewModel.activeBeepTargets.collectAsStateWithLifecycle()
     val isRescuerScanning by viewModel.isRescuerScanning.collectAsStateWithLifecycle()
     val isRescuerAuthenticated by viewModel.isRescuerAuthenticated.collectAsStateWithLifecycle()
     val rescuerAuthError by viewModel.rescuerAuthError.collectAsStateWithLifecycle()
@@ -283,6 +286,8 @@ private fun AfetMeshRoot(
                     countdownSeconds = countdownSeconds,
                     isAlarmMuted = isAlarmMuted,
                     isWhistleActive = isWhistleActive,
+                    whistleMode = whistleMode,
+                    remoteWhistleRescuerId = remoteWhistleRescuerId,
                     relayedPacketCount = relayedPacketCount,
                     relayPoolSize = relayPoolSize,
                     filteredOutCityPacketCount = filteredOutCityPacketCount,
@@ -321,6 +326,8 @@ private fun AfetMeshRoot(
                         operationCityCode = operationCityCode,
                         includeGuestCities = includeGuestCities,
                         filteredOutCityPacketCount = filteredOutCityPacketCount,
+                        activeBeepTargets = activeBeepTargets,
+                        onToggleRemoteBeep = viewModel::toggleRemoteBeep,
                         onSetTopologyGraphMode = viewModel::setTopologyGraphMode,
                         onChangeOperationCity = viewModel::setRescuerOperationCity,
                         onToggleIncludeGuestCities = viewModel::setIncludeGuestCities,
@@ -404,6 +411,7 @@ private fun AfetMeshRoot(
                 viewModel.simulateWakeUpForCity(context, isGateReady, targetCity)
             },
             onSimulatedBatteryChange = viewModel::setSimulatedBattery,
+            onSimulateIncomingBeep = viewModel::simulateIncomingBeepRequest,
             onTriggerCityChangePopup = viewModel::triggerSimulatedCityChange,
             onOpenRescuerRadar = {
                 currentMode = AppMode.RESCUER

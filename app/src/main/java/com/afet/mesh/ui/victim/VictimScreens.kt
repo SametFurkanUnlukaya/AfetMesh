@@ -30,8 +30,8 @@ import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.BatteryAlert
 import androidx.compose.material.icons.filled.BatteryFull
 import androidx.compose.material.icons.filled.Bluetooth
+import androidx.compose.material.icons.filled.Campaign
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.LocationCity
 import androidx.compose.material.icons.filled.MedicalServices
 import androidx.compose.material.icons.filled.Person
@@ -63,6 +63,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -77,11 +78,71 @@ import com.afet.mesh.model.CityCatalog
 import com.afet.mesh.model.MedicalCondition
 import com.afet.mesh.power.BatteryState
 import com.afet.mesh.power.UserProfile
+import com.afet.mesh.power.WhistleMode
 import com.afet.mesh.ui.components.CityPickerDialog
 import com.afet.mesh.ui.theme.AfetColors
 
 @Composable
 fun VictimHomeScreen(
+    victimPhase: VictimUiPhase,
+    userProfile: UserProfile,
+    batteryState: BatteryState,
+    bleState: BleEngineState,
+    countdownSeconds: Int,
+    isAlarmMuted: Boolean,
+    isWhistleActive: Boolean,
+    whistleMode: WhistleMode,
+    remoteWhistleRescuerId: String?,
+    relayedPacketCount: Int,
+    relayPoolSize: Int,
+    filteredOutCityPacketCount: Int,
+    profileSavedBanner: Boolean,
+    onSaveProfile: (fullName: String, bloodType: BloodType, cityCode: Int, medicalFlags: Int) -> Unit,
+    onConfirmSafeRelay: () -> Unit,
+    onConfirmTrappedSos: () -> Unit,
+    onReturnToStandby: () -> Unit,
+    onToggleMuteAlarm: () -> Unit,
+    onToggleWhistle: () -> Unit,
+    onBackToModeSelection: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(modifier = modifier.fillMaxSize()) {
+        VictimPhaseContent(
+            victimPhase = victimPhase,
+            userProfile = userProfile,
+            batteryState = batteryState,
+            bleState = bleState,
+            countdownSeconds = countdownSeconds,
+            isAlarmMuted = isAlarmMuted,
+            isWhistleActive = isWhistleActive,
+            relayedPacketCount = relayedPacketCount,
+            relayPoolSize = relayPoolSize,
+            filteredOutCityPacketCount = filteredOutCityPacketCount,
+            profileSavedBanner = profileSavedBanner,
+            onSaveProfile = onSaveProfile,
+            onConfirmSafeRelay = onConfirmSafeRelay,
+            onConfirmTrappedSos = onConfirmTrappedSos,
+            onReturnToStandby = onReturnToStandby,
+            onToggleMuteAlarm = onToggleMuteAlarm,
+            onToggleWhistle = onToggleWhistle,
+            onBackToModeSelection = onBackToModeSelection,
+        )
+
+        // Görevli uzaktan düdük çaldırdığında her ekranın üstünde görünen uyarı şeridi
+        AnimatedVisibility(
+            visible = whistleMode == WhistleMode.REMOTE,
+            modifier = Modifier.align(Alignment.TopCenter),
+        ) {
+            RemoteWhistleBanner(
+                rescuerId = remoteWhistleRescuerId,
+                onStop = onToggleWhistle,
+            )
+        }
+    }
+}
+
+@Composable
+private fun VictimPhaseContent(
     victimPhase: VictimUiPhase,
     userProfile: UserProfile,
     batteryState: BatteryState,
@@ -883,23 +944,11 @@ private fun TrappedAmoledSosScreen(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Button(
+            BigWhistleButton(
+                isActive = isWhistleActive,
                 onClick = onToggleWhistle,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(60.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (isWhistleActive) AfetColors.WarningAmber else Color(0xFF1F2937),
-                    contentColor = if (isWhistleActive) AfetColors.OledBlack else Color.White,
-                ),
-            ) {
-                Icon(Icons.Default.GraphicEq, contentDescription = null)
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = if (isWhistleActive) "Düdük / Ses Çalmayı Durdur" else "Düdük / Ses Çal",
-                    fontWeight = FontWeight.Bold,
-                )
-            }
+                modifier = Modifier.align(Alignment.CenterHorizontally),
+            )
 
             OutlinedButton(
                 onClick = onReturnToStandby,
@@ -908,6 +957,142 @@ private fun TrappedAmoledSosScreen(
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFD4D4D4)),
             ) {
                 Text("Güvendeyim / Sinyali Durdur")
+            }
+        }
+    }
+}
+
+/**
+ * Enkaz altındaki kazazedenin tek dokunuşla düdük sesi başlatıp durdurabileceği büyük, nabız
+ * efektli yuvarlak buton. Karanlıkta ve panik anında kolay bulunması için ekranın ortasına konur.
+ */
+@Composable
+private fun BigWhistleButton(
+    isActive: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val transition = rememberInfiniteTransition(label = "whistlePulse")
+    val pulse by transition.animateFloat(
+        initialValue = 1f,
+        targetValue = 1.12f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 550),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "whistleScale",
+    )
+
+    Column(
+        modifier = modifier,
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(contentAlignment = Alignment.Center, modifier = Modifier.size(190.dp)) {
+            if (isActive) {
+                Box(
+                    modifier = Modifier
+                        .size(170.dp)
+                        .scale(pulse)
+                        .background(AfetColors.WarningAmber.copy(alpha = 0.25f), CircleShape),
+                )
+            }
+            Button(
+                onClick = onClick,
+                shape = CircleShape,
+                modifier = Modifier.size(150.dp),
+                border = BorderStroke(3.dp, if (isActive) Color.White else AfetColors.WarningAmber),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (isActive) AfetColors.WarningAmber else Color(0xFF111111),
+                    contentColor = if (isActive) AfetColors.OledBlack else AfetColors.WarningAmber,
+                ),
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(
+                        imageVector = Icons.Default.Campaign,
+                        contentDescription = null,
+                        modifier = Modifier.size(48.dp),
+                    )
+                    Text(
+                        text = if (isActive) "DURDUR" else "DÜDÜK",
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Black,
+                    )
+                }
+            }
+        }
+        Text(
+            text = if (isActive) {
+                "Düdük çalıyor — kurtarma ekibi sesinizi takip edebilir"
+            } else {
+                "Yakında ses duyarsanız basın: telefonunuz yüksek sesle öter"
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = if (isActive) AfetColors.WarningAmber else AfetColors.TextSecondary,
+            textAlign = TextAlign.Center,
+        )
+    }
+}
+
+/**
+ * Görevli cihazından BLE ile uzaktan düdük isteği geldiğinde gösterilen şerit.
+ */
+@Composable
+private fun RemoteWhistleBanner(
+    rescuerId: String?,
+    onStop: () -> Unit,
+) {
+    val transition = rememberInfiniteTransition(label = "remoteBanner")
+    val alpha by transition.animateFloat(
+        initialValue = 0.6f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 500),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "remoteBannerAlpha",
+    )
+    Surface(
+        color = AfetColors.WarningAmber,
+        shape = MaterialTheme.shapes.medium,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(12.dp),
+        shadowElevation = 8.dp,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = Icons.Default.Campaign,
+                contentDescription = null,
+                tint = AfetColors.OledBlack,
+                modifier = Modifier
+                    .size(30.dp)
+                    .alpha(alpha),
+            )
+            Spacer(modifier = Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "KURTARMA EKİBİ YAKINDA!",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Black,
+                    color = AfetColors.OledBlack,
+                )
+                Text(
+                    text = "Görevli ${rescuerId ?: ""} telefonunuzu çaldırıyor. Sesinizi duyup yerinizi bulmaya çalışıyorlar. Susturursanız 30 sn tekrar çalmaz.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AfetColors.OledBlack,
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            OutlinedButton(
+                onClick = onStop,
+                border = BorderStroke(1.dp, AfetColors.OledBlack),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = AfetColors.OledBlack),
+            ) {
+                Text("Sustur", fontWeight = FontWeight.Bold)
             }
         }
     }
