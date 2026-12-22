@@ -2,6 +2,7 @@ package com.afet.mesh
 
 import android.content.Context
 import com.afet.mesh.ble.BleEngine
+import com.afet.mesh.model.MeshPacket
 import com.afet.mesh.power.AndroidCityLocationResolver
 import com.afet.mesh.power.BatteryController
 import com.afet.mesh.power.CityChangeDetector
@@ -15,6 +16,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
 /**
@@ -62,6 +64,9 @@ object AfetMeshContainer {
     private val _operatingMode = MutableStateFlow(OperatingMode.IDLE)
     val operatingMode: StateFlow<OperatingMode> = _operatingMode.asStateFlow()
 
+    private val _isRescuerScanning = MutableStateFlow(false)
+    val isRescuerScanning: StateFlow<Boolean> = _isRescuerScanning.asStateFlow()
+
     fun initialize(context: Context) {
         if (initialized) return
         synchronized(lock) {
@@ -92,6 +97,7 @@ object AfetMeshContainer {
                 scope = appScope,
             )
             startRemoteBeepListener()
+            startPolicyAndPacketCoordinator()
             initialized = true
         }
     }
@@ -111,6 +117,74 @@ object AfetMeshContainer {
                 }
             }
         }
+    }
+
+    /**
+     * Güç politikası (Bencil Mod), rol ve yerel yayın paketini tek bir merkezden yönetir.
+     * Hem ön plan servisi hem de simülasyon/fallback akışı bu tek kaynağı kullanır.
+     */
+    private fun startPolicyAndPacketCoordinator() {
+        appScope.launch {
+            combine(
+                batteryController.batteryState,
+                _operatingMode,
+                _isRescuerScanning,
+                userPrefs.profileFlow,
+                meshRouter.operationCityCode,
+            ) { battery, mode, rescuerScanning, profile, opCity ->
+                val isRescuer = mode == OperatingMode.RESCUER
+                bleEngine.updatePowerAndRolePolicy(
+                    isLowBatteryMode = battery.isLowBatteryMode,
+                    isRescuerMode = isRescuer,
+                )
+                meshRouter.setRescuerRole(isRescuer)
+                meshRouter.setSelfishMode(battery.isLowBatteryMode && !isRescuer)
+
+                when (mode) {
+                    OperatingMode.RESCUER -> {
+                        if (rescuerScanning) {
+                            meshRouter.updateOwnPacket(
+                                MeshPacket(
+                                    packetType = MeshPacket.PACKET_TYPE_WAKE_UP,
+                                    deviceId = profile.deviceId,
+                                    status = MeshPacket.STATUS_SAFE_RELAY_ONLY,
+                                    batteryLevel = battery.effectiveLevelByte,
+                                    bloodType = profile.bloodType.code,
+                                    hopCount = 0,
+                                    cityCode = opCity,
+                                    medicalFlags = 0,
+                                ),
+                            )
+                        } else {
+                            meshRouter.updateOwnPacket(null)
+                        }
+                    }
+
+                    OperatingMode.VICTIM -> {
+                        meshRouter.updateOwnPacket(
+                            MeshPacket(
+                                packetType = MeshPacket.PACKET_TYPE_VICTIM_DATA,
+                                deviceId = profile.deviceId,
+                                status = profile.status,
+                                batteryLevel = battery.effectiveLevelByte,
+                                bloodType = profile.bloodType.code,
+                                hopCount = 0,
+                                cityCode = profile.cityCode,
+                                medicalFlags = profile.medicalFlags,
+                            ),
+                        )
+                    }
+
+                    OperatingMode.IDLE -> {
+                        meshRouter.updateOwnPacket(null)
+                    }
+                }
+            }.collect {}
+        }
+    }
+
+    fun setRescuerScanning(scanning: Boolean) {
+        _isRescuerScanning.value = scanning
     }
 
     fun setOperatingMode(mode: OperatingMode) {

@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.BatteryFull
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.Campaign
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.LocationCity
 import androidx.compose.material.icons.filled.MedicalServices
 import androidx.compose.material.icons.filled.Person
@@ -225,6 +226,9 @@ private fun VictimStandbyScreen(
     var selectedCityCode by remember(userProfile.deviceId) { mutableIntStateOf(userProfile.cityCode) }
     var selectedMedicalFlags by remember(userProfile.deviceId) { mutableIntStateOf(userProfile.medicalFlags) }
     var showCityPicker by rememberSaveable { mutableStateOf(false) }
+    var isEditingProfile by rememberSaveable(userProfile.deviceId) {
+        mutableStateOf(!userProfile.hasSavedProfile)
+    }
 
     LaunchedEffect(userProfile) {
         fullName = userProfile.fullName
@@ -341,161 +345,298 @@ private fun VictimStandbyScreen(
             SelfishModeWarningCard()
         }
 
-        // Profil Kartı
-        Card(
-            colors = CardDefaults.cardColors(containerColor = AfetColors.SurfaceCard),
-            border = BorderStroke(1.dp, AfetColors.OutlineSubtle),
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+        // Profil Özeti veya Düzenleme Formu
+        if (!isEditingProfile && userProfile.hasSavedProfile) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = AfetColors.SurfaceCard),
+                border = BorderStroke(1.dp, AfetColors.OutlineSubtle),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.Person,
-                        contentDescription = null,
-                        tint = AfetColors.RescuerCyan,
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Person,
+                                contentDescription = null,
+                                tint = AfetColors.SafeEmerald,
+                            )
+                            Text(
+                                text = "Kayıtlı Kimlik ve Sağlık Özeti",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                        Surface(
+                            color = AfetColors.EmergencyRed.copy(alpha = 0.2f),
+                            shape = MaterialTheme.shapes.small,
+                            border = BorderStroke(1.dp, AfetColors.EmergencyRed),
+                        ) {
+                            Text(
+                                text = userProfile.bloodType.toDisplayLabel(),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Black,
+                                color = Color.White,
+                            )
+                        }
+                    }
+
+                    AnimatedVisibility(visible = profileSavedBanner) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.CheckCircle,
+                                contentDescription = null,
+                                tint = AfetColors.SafeEmerald,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = "Profil kaydedildi ve BLE paketine işlendi.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = AfetColors.SafeEmerald,
+                            )
+                        }
+                    }
+
                     Text(
-                        text = "Acil Durum Kimlik ve Sağlık Profili",
-                        style = MaterialTheme.typography.titleMedium,
+                        text = userProfile.fullName.ifBlank { "İsim belirtilmedi" },
+                        style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold,
+                        color = Color.White,
                     )
-                }
 
-                // Kayıtlı Şehir Seçici
-                OutlinedButton(
-                    onClick = { showCityPicker = true },
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.LocationCity,
-                        contentDescription = null,
-                        tint = AfetColors.RescuerCyan,
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "Kayıtlı Şehir: ${CityCatalog.formatLabel(selectedCityCode)}",
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-
-                OutlinedTextField(
-                    value = fullName,
-                    onValueChange = { fullName = it },
-                    label = { Text("Ad - Soyad") },
-                    placeholder = { Text("Örn: Ahmet Yılmaz") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                Text(
-                    text = "Kan Grubu",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                )
-
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    BloodType.entries.forEach { blood ->
-                        val isSelected = selectedBlood == blood
-                        FilterChip(
-                            selected = isSelected,
-                            onClick = { selectedBlood = blood },
-                            label = {
-                                Text(
-                                    text = blood.toDisplayLabel(),
-                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                                )
-                            },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = AfetColors.EmergencyRed,
-                                selectedLabelColor = Color.White,
-                            ),
-                        )
-                    }
-                }
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.MedicalServices,
-                        contentDescription = null,
-                        tint = AfetColors.WarningAmber,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Text(
-                        text = "Kritik Durum / Hastalık Etiketleri (BLE 1 Byte)",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    MedicalCondition.entries.forEach { condition ->
-                        val isSelected = (selectedMedicalFlags and condition.bitMask) != 0
-                        FilterChip(
-                            selected = isSelected,
-                            onClick = {
-                                selectedMedicalFlags = selectedMedicalFlags xor condition.bitMask
-                            },
-                            label = {
-                                Text(
-                                    text = condition.label,
-                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                                )
-                            },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = AfetColors.WarningAmber,
-                                selectedLabelColor = AfetColors.OledBlack,
-                            ),
-                        )
-                    }
-                }
-
-                Button(
-                    onClick = {
-                        onSaveProfile(fullName, selectedBlood, selectedCityCode, selectedMedicalFlags)
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = AfetColors.RescuerCyan,
-                        contentColor = AfetColors.OledBlack,
-                    ),
-                ) {
-                    Text("Profili Kaydet", fontWeight = FontWeight.Bold)
-                }
-
-                AnimatedVisibility(visible = profileSavedBanner) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Icon(
-                            imageVector = Icons.Default.CheckCircle,
+                            imageVector = Icons.Default.LocationCity,
                             contentDescription = null,
-                            tint = AfetColors.SafeEmerald,
+                            tint = AfetColors.RescuerCyan,
                             modifier = Modifier.size(18.dp),
                         )
                         Text(
-                            text = "Profil, şehir (${CityCatalog.getName(selectedCityCode)}) ve hastalık etiketleri BLE paketine işlendi.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = AfetColors.SafeEmerald,
+                            text = "Kayıtlı Şehir: ${userProfile.cityDisplayLabel}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                    }
+
+                    val conditions = userProfile.medicalConditions
+                    if (conditions.isNotEmpty()) {
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            conditions.forEach { condition ->
+                                Surface(
+                                    color = AfetColors.WarningAmber.copy(alpha = 0.16f),
+                                    shape = MaterialTheme.shapes.small,
+                                    border = BorderStroke(1.dp, AfetColors.WarningAmber),
+                                ) {
+                                    Text(
+                                        text = condition.label,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = AfetColors.WarningAmber,
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = "Ek kritik durum / hastalık etiketi seçilmedi.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = { isEditingProfile = true },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Edit,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Profili Düzenle", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        } else {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = AfetColors.SurfaceCard),
+                border = BorderStroke(1.dp, AfetColors.OutlineSubtle),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Person,
+                            contentDescription = null,
+                            tint = AfetColors.RescuerCyan,
+                        )
+                        Text(
+                            text = "Acil Durum Kimlik ve Sağlık Profili",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+
+                    // Kayıtlı Şehir Seçici
+                    OutlinedButton(
+                        onClick = { showCityPicker = true },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.LocationCity,
+                            contentDescription = null,
+                            tint = AfetColors.RescuerCyan,
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Kayıtlı Şehir: ${CityCatalog.formatLabel(selectedCityCode)}",
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+
+                    OutlinedTextField(
+                        value = fullName,
+                        onValueChange = { fullName = it },
+                        label = { Text("Ad - Soyad") },
+                        placeholder = { Text("Örn: Ahmet Yılmaz") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    Text(
+                        text = "Kan Grubu",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        BloodType.entries.forEach { blood ->
+                            val isSelected = selectedBlood == blood
+                            FilterChip(
+                                selected = isSelected,
+                                onClick = { selectedBlood = blood },
+                                label = {
+                                    Text(
+                                        text = blood.toDisplayLabel(),
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                    )
+                                },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = AfetColors.EmergencyRed,
+                                    selectedLabelColor = Color.White,
+                                ),
+                            )
+                        }
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.MedicalServices,
+                            contentDescription = null,
+                            tint = AfetColors.WarningAmber,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = "Kritik Durum / Hastalık Etiketleri (BLE 1 Byte)",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        MedicalCondition.entries.forEach { condition ->
+                            val isSelected = (selectedMedicalFlags and condition.bitMask) != 0
+                            FilterChip(
+                                selected = isSelected,
+                                onClick = {
+                                    selectedMedicalFlags = selectedMedicalFlags xor condition.bitMask
+                                },
+                                label = {
+                                    Text(
+                                        text = condition.label,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                                    )
+                                },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = AfetColors.WarningAmber,
+                                    selectedLabelColor = AfetColors.OledBlack,
+                                ),
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (userProfile.hasSavedProfile) {
+                            OutlinedButton(
+                                onClick = {
+                                    fullName = userProfile.fullName
+                                    selectedBlood = userProfile.bloodType
+                                    selectedCityCode = userProfile.cityCode
+                                    selectedMedicalFlags = userProfile.medicalFlags
+                                    isEditingProfile = false
+                                },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("Vazgeç")
+                            }
+                        }
+                        Button(
+                            onClick = {
+                                onSaveProfile(fullName, selectedBlood, selectedCityCode, selectedMedicalFlags)
+                                isEditingProfile = false
+                            },
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = AfetColors.RescuerCyan,
+                                contentColor = AfetColors.OledBlack,
+                            ),
+                        ) {
+                            Text("Profili Kaydet", fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             }

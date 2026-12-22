@@ -3,6 +3,7 @@ package com.afet.mesh.ui.components
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.NotificationManager
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.content.BroadcastReceiver
@@ -28,6 +29,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BluetoothDisabled
+import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Warning
@@ -39,6 +42,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -60,19 +64,22 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.afet.mesh.ui.theme.AfetColors
 
 /**
- * Android sürümüne göre BLE + Bildirim çalışma zamanı izinlerini ve Bluetooth adaptör durumunu
- * kontrol eden, kalıcı red ("Bir daha sorma") durumunda Uygulama Ayarlarına yönlendiren kapı bileşeni.
+ * Android sürümüne göre BLE + Bildirim çalışma zamanı izinlerini, Bluetooth adaptör durumunu,
+ * Android 14+ kilit ekranı uyandırma iznini ve opsiyonel yaklaşık konum iznini yöneten kapı bileşeni.
  */
 @Composable
 fun PermissionAndBluetoothGate(
     onGateReadyChanged: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    onOptionalLocationGranted: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
     var refreshTick by rememberSaveable { mutableIntStateOf(0) }
     var hasRequestedOnce by rememberSaveable { mutableStateOf(false) }
+    var fullScreenPromptDismissed by rememberSaveable { mutableStateOf(false) }
+    var locationPromptDismissed by rememberSaveable { mutableStateOf(false) }
 
     // Bluetooth aç/kapa değişikliklerini ve ON_RESUME dönüşlerini canlı izle
     DisposableEffect(context, lifecycleOwner) {
@@ -117,15 +124,28 @@ fun PermissionAndBluetoothGate(
 
     val activity = context.findActivity()
     val permanentlyDenied = hasRequestedOnce && missingPermissions.isNotEmpty() && (
-        activity == null || missingPermissions.any { perm ->
-            !ActivityCompat.shouldShowRequestPermissionRationale(activity, perm)
-        }
-        )
+            activity == null || missingPermissions.any { perm ->
+                !ActivityCompat.shouldShowRequestPermissionRationale(activity, perm)
+            }
+            )
 
     val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
     val bluetoothAdapter = bluetoothManager?.adapter
     val isBluetoothEnabled = isBluetoothEnabledSafe(bluetoothAdapter)
     val isReady = missingPermissions.isEmpty() && isBluetoothEnabled
+
+    val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+    val canUseFullScreenIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        notificationManager?.canUseFullScreenIntent() != false
+    } else {
+        true
+    }
+
+    val hasAnyLocationPermission =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) ==
+                PackageManager.PERMISSION_GRANTED ||
+                ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
+                PackageManager.PERMISSION_GRANTED
 
     LaunchedEffect(isReady) {
         onGateReadyChanged(isReady)
@@ -136,6 +156,17 @@ fun PermissionAndBluetoothGate(
     ) {
         hasRequestedOnce = true
         refreshTick++
+    }
+
+    val optionalLocationLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        refreshTick++
+        if (granted) {
+            onOptionalLocationGranted()
+        } else {
+            locationPromptDismissed = true
+        }
     }
 
     val enableBluetoothLauncher = rememberLauncherForActivityResult(
@@ -307,6 +338,108 @@ fun PermissionAndBluetoothGate(
                 }
             }
         }
+    } else if (!canUseFullScreenIntent && !fullScreenPromptDismissed) {
+        Card(
+            modifier = modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            colors = CardDefaults.cardColors(containerColor = AfetColors.SurfaceCard),
+            border = BorderStroke(1.dp, AfetColors.WarningAmber),
+        ) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Default.NotificationsActive,
+                        contentDescription = null,
+                        tint = AfetColors.WarningAmber,
+                        modifier = Modifier.size(22.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Kilit Ekranı Acil Uyandırma",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Ekran kilitliyken kurtarma ekibi WAKE_UP sinyali geldiğinde triyaj ekranının otomatik açılması için tam ekran bildirim izni önerilir.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    TextButton(onClick = { fullScreenPromptDismissed = true }) {
+                        Text("Sonra")
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        onClick = { openFullScreenIntentSettings(context) },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AfetColors.WarningAmber,
+                            contentColor = AfetColors.OledBlack,
+                        ),
+                    ) {
+                        Text("Ayarı Aç", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+    } else if (!hasAnyLocationPermission && !locationPromptDismissed) {
+        Card(
+            modifier = modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            colors = CardDefaults.cardColors(containerColor = AfetColors.SurfaceCard),
+            border = BorderStroke(1.dp, AfetColors.OutlineSubtle),
+        ) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Default.LocationOn,
+                        contentDescription = null,
+                        tint = AfetColors.RescuerCyan,
+                        modifier = Modifier.size(22.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Otomatik Şehir Algılama (İsteğe Bağlı)",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Başka bir ile seyahat ettiğinizde AfetMesh şehir ağını otomatik önerebilmesi için yaklaşık konum izni verebilirsiniz. BLE ağı bu izin olmadan da çalışır.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    TextButton(onClick = { locationPromptDismissed = true }) {
+                        Text("Şimdi Değil")
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        onClick = {
+                            optionalLocationLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AfetColors.RescuerCyan,
+                            contentColor = AfetColors.OledBlack,
+                        ),
+                    ) {
+                        Text("Konum İzni Ver", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -333,6 +466,24 @@ private fun isBluetoothEnabledSafe(adapter: BluetoothAdapter?): Boolean {
     } catch (_: Exception) {
         false
     }
+}
+
+private fun openFullScreenIntentSettings(context: Context) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        try {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+                Uri.fromParts("package", context.packageName, null),
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            return
+        } catch (_: Exception) {
+            // OEM cihaz desteklemiyorsa standart uygulama ayarlarına düş
+        }
+    }
+    openAppSettings(context)
 }
 
 private fun openAppSettings(context: Context) {

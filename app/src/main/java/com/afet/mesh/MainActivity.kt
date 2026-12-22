@@ -8,6 +8,7 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -26,6 +27,7 @@ import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.Science
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Sos
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -44,7 +46,10 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -148,13 +153,28 @@ private fun AfetMeshRoot(
     val simulatorConfig by viewModel.simulatorConfig.collectAsStateWithLifecycle()
     val simulatorTickCount by viewModel.simulatorTickCount.collectAsStateWithLifecycle()
 
-    var currentMode by rememberSaveable { mutableStateOf(AppMode.MODE_SELECTION) }
+    val initialMode = remember {
+        when (viewModel.getSavedRole()) {
+            "VICTIM" -> AppMode.VICTIM
+            "RESCUER" -> AppMode.RESCUER
+            else -> AppMode.MODE_SELECTION
+        }
+    }
+    var currentMode by rememberSaveable { mutableStateOf(initialMode) }
     var isGateReady by rememberSaveable { mutableStateOf(false) }
     var showSimulationDialog by rememberSaveable { mutableStateOf(false) }
+    var showModeSwitchConfirmDialog by rememberSaveable { mutableStateOf(false) }
+    var devTapCount by remember { mutableIntStateOf(0) }
+    var lastDevTapMs by remember { mutableLongStateOf(0L) }
 
-    // 24 saatte bir akıllı şehir değişikliği kontrolü
+    // Açılışta 24 saatlik şehir değişimi kontrolü ve kayıtlı rolü otomatik başlatma
     LaunchedEffect(Unit) {
         viewModel.checkCityChangeIfDue()
+        when (currentMode) {
+            AppMode.VICTIM -> viewModel.enterVictimMode(context, isGateReady)
+            AppMode.RESCUER -> viewModel.enterRescuerMode(context, isGateReady)
+            AppMode.MODE_SELECTION -> Unit
+        }
     }
 
     LaunchedEffect(wakeUpLaunchSignal) {
@@ -173,6 +193,8 @@ private fun AfetMeshRoot(
     }
 
     val isPureAmoledScreen = currentMode == AppMode.VICTIM && victimPhase == VictimUiPhase.TRAPPED_SOS
+    val isInActiveSession = currentMode == AppMode.VICTIM ||
+            (currentMode == AppMode.RESCUER && isRescuerAuthenticated)
 
     Scaffold(
         modifier = Modifier.fillMaxSize(),
@@ -186,9 +208,19 @@ private fun AfetMeshRoot(
                             fontWeight = FontWeight.Black,
                         )
                         Spacer(modifier = Modifier.width(8.dp))
+                        // Kazazede/Ana ekranda gizli geliştirici tetikleyicisi: 5 kez dokunma
                         Surface(
                             color = AfetColors.SurfaceElevated,
                             shape = MaterialTheme.shapes.small,
+                            modifier = Modifier.clickable {
+                                val now = System.currentTimeMillis()
+                                devTapCount = if (now - lastDevTapMs <= 2_500L) devTapCount + 1 else 1
+                                lastDevTapMs = now
+                                if (devTapCount >= 5) {
+                                    devTapCount = 0
+                                    showSimulationDialog = true
+                                }
+                            },
                         ) {
                             Text(
                                 text = userProfile.deviceId,
@@ -201,11 +233,11 @@ private fun AfetMeshRoot(
                     }
                 },
                 navigationIcon = {
-                    if (currentMode != AppMode.MODE_SELECTION) {
+                    if (currentMode == AppMode.RESCUER && !isRescuerAuthenticated) {
                         IconButton(
                             onClick = {
                                 currentMode = AppMode.MODE_SELECTION
-                                viewModel.returnToModeSelection()
+                                viewModel.returnToModeSelection(context)
                             },
                         ) {
                             Icon(
@@ -217,6 +249,13 @@ private fun AfetMeshRoot(
                 },
                 actions = {
                     if (currentMode == AppMode.RESCUER && isRescuerAuthenticated) {
+                        IconButton(onClick = { showSimulationDialog = true }) {
+                            Icon(
+                                imageVector = Icons.Default.Science,
+                                contentDescription = "Simülasyon / Test",
+                                tint = AfetColors.RescuerCyan,
+                            )
+                        }
                         IconButton(onClick = { viewModel.logoutRescuer(context) }) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Filled.Logout,
@@ -225,13 +264,14 @@ private fun AfetMeshRoot(
                             )
                         }
                     }
-                    // Simülasyon açma ikonu SADECE üst barda yer alır
-                    IconButton(onClick = { showSimulationDialog = true }) {
-                        Icon(
-                            imageVector = Icons.Default.Science,
-                            contentDescription = "Simülasyon / Test",
-                            tint = AfetColors.RescuerCyan,
-                        )
+                    if (isInActiveSession && !isPureAmoledScreen) {
+                        IconButton(onClick = { showModeSwitchConfirmDialog = true }) {
+                            Icon(
+                                imageVector = Icons.Default.SwapHoriz,
+                                contentDescription = "Mod Değiştir",
+                                tint = AfetColors.TextPrimary,
+                            )
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -258,6 +298,7 @@ private fun AfetMeshRoot(
                             viewModel.onPermissionsAndBluetoothReady(context)
                         }
                     },
+                    onOptionalLocationGranted = viewModel::checkCityChangeIfDue,
                 )
             }
 
@@ -299,8 +340,7 @@ private fun AfetMeshRoot(
                     onToggleMuteAlarm = viewModel::toggleMuteTriageAlarm,
                     onToggleWhistle = viewModel::toggleWhistleBeacon,
                     onBackToModeSelection = {
-                        currentMode = AppMode.MODE_SELECTION
-                        viewModel.returnToModeSelection()
+                        showModeSwitchConfirmDialog = true
                     },
                 )
 
@@ -312,7 +352,7 @@ private fun AfetMeshRoot(
                         onLogin = viewModel::loginRescuer,
                         onBackToModeSelection = {
                             currentMode = AppMode.MODE_SELECTION
-                            viewModel.returnToModeSelection()
+                            viewModel.returnToModeSelection(context)
                         },
                     )
                 } else {
@@ -334,13 +374,59 @@ private fun AfetMeshRoot(
                         onToggleScanning = { viewModel.toggleRescuerScanning(context, isGateReady) },
                         onRefreshStaleNodes = viewModel::refreshStaleNodes,
                         onBackToModeSelection = {
-                            currentMode = AppMode.MODE_SELECTION
-                            viewModel.returnToModeSelection()
+                            showModeSwitchConfirmDialog = true
                         },
                     )
                 }
             }
         }
+    }
+
+    // Kontrollü Mod Değiştirme Onay Penceresi
+    if (showModeSwitchConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showModeSwitchConfirmDialog = false },
+            containerColor = AfetColors.SurfaceCard,
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.SwapHoriz,
+                    contentDescription = null,
+                    tint = AfetColors.WarningAmber,
+                )
+            },
+            title = {
+                Text(
+                    text = "Mod Değiştir",
+                    fontWeight = FontWeight.Bold,
+                )
+            },
+            text = {
+                Text(
+                    text = "Aktif AfetMesh oturumunu ve arka plan taramasını durdurup rol seçim ekranına dönmek istiyor musunuz?",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showModeSwitchConfirmDialog = false
+                        currentMode = AppMode.MODE_SELECTION
+                        viewModel.returnToModeSelection(context)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AfetColors.WarningAmber,
+                        contentColor = AfetColors.OledBlack,
+                    ),
+                ) {
+                    Text("Evet, Değiştir", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showModeSwitchConfirmDialog = false }) {
+                    Text("Vazgeç")
+                }
+            },
+        )
     }
 
     // 24 Saatlik Akıllı Şehir Değişikliği Onay Pop-up'ı
@@ -473,8 +559,8 @@ private fun ModeSelectionScreen(
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
                     text = "ID: $deviceId • $registeredCityLabel • Pil: %$batteryPercent" +
-                        (if (isLowBatteryMode) " (Bencil Mod)" else "") +
-                        " • " + (if (isGateReady) "BLE Hazır" else "İzin/BT Bekleniyor"),
+                            (if (isLowBatteryMode) " (Bencil Mod)" else "") +
+                            " • " + (if (isGateReady) "BLE Hazır" else "İzin/BT Bekleniyor"),
                     style = MaterialTheme.typography.labelMedium,
                     color = if (isGateReady) AfetColors.SafeEmerald else AfetColors.WarningAmber,
                     textAlign = TextAlign.Center,

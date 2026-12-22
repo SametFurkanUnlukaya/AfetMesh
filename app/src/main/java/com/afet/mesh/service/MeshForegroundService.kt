@@ -64,7 +64,10 @@ class MeshForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP_SERVICE -> {
+                AfetMeshContainer.setRescuerScanning(false)
+                AfetMeshContainer.alarmController.stopAll()
                 AfetMeshContainer.meshRouter.stop()
+                AfetMeshContainer.meshRouter.updateOwnPacket(null)
                 AfetMeshContainer.setOperatingMode(OperatingMode.IDLE)
                 stopForegroundSafely()
                 stopSelf()
@@ -73,11 +76,13 @@ class MeshForegroundService : Service() {
 
             ACTION_START_RESCUER_MODE -> {
                 AfetMeshContainer.setOperatingMode(OperatingMode.RESCUER)
+                AfetMeshContainer.setRescuerScanning(true)
                 AfetMeshContainer.meshRouter.start()
             }
 
             ACTION_TRIGGER_WAKE_UP -> {
                 AfetMeshContainer.setOperatingMode(OperatingMode.RESCUER)
+                AfetMeshContainer.setRescuerScanning(true)
                 AfetMeshContainer.meshRouter.start()
                 val profile = AfetMeshContainer.userPrefs.profileFlow.value
                 val opCity = AfetMeshContainer.userPrefs.getRescuerOperationCityCode()
@@ -95,6 +100,7 @@ class MeshForegroundService : Service() {
             }
 
             ACTION_START_VICTIM_MODE, null -> {
+                AfetMeshContainer.setRescuerScanning(false)
                 if (AfetMeshContainer.operatingMode.value == OperatingMode.IDLE) {
                     AfetMeshContainer.setOperatingMode(OperatingMode.VICTIM)
                 }
@@ -108,6 +114,8 @@ class MeshForegroundService : Service() {
         coordinatorJob?.cancel()
         wakeUpCollectorJob?.cancel()
         remoteWhistleCollectorJob?.cancel()
+        AfetMeshContainer.setRescuerScanning(false)
+        AfetMeshContainer.alarmController.stopAll()
         AfetMeshContainer.meshRouter.stop()
         AfetMeshContainer.batteryController.stopMonitoring()
         releaseWakeLock()
@@ -124,46 +132,13 @@ class MeshForegroundService : Service() {
         coordinatorJob?.cancel()
         coordinatorJob = serviceScope.launch {
             combine(
-                userPrefs.profileFlow,
                 batteryController.batteryState,
                 AfetMeshContainer.operatingMode,
                 bleEngine.bleState,
                 meshRouter.discoveredNodes,
-            ) { profile, battery, mode, bleState, discoveredNodes ->
+            ) { battery, mode, bleState, discoveredNodes ->
                 val isRescuer = mode == OperatingMode.RESCUER
                 val isSelfish = battery.isLowBatteryMode && !isRescuer
-
-                bleEngine.updatePowerAndRolePolicy(
-                    isLowBatteryMode = battery.isLowBatteryMode,
-                    isRescuerMode = isRescuer,
-                )
-                meshRouter.setSelfishMode(isSelfish)
-
-                val packet = if (isRescuer) {
-                    MeshPacket(
-                        packetType = MeshPacket.PACKET_TYPE_WAKE_UP,
-                        deviceId = profile.deviceId,
-                        status = MeshPacket.STATUS_SAFE_RELAY_ONLY,
-                        batteryLevel = battery.effectiveLevelByte,
-                        bloodType = profile.bloodType.code,
-                        hopCount = 0,
-                        cityCode = userPrefs.getRescuerOperationCityCode(),
-                        medicalFlags = 0,
-                    )
-                } else {
-                    MeshPacket(
-                        packetType = MeshPacket.PACKET_TYPE_VICTIM_DATA,
-                        deviceId = profile.deviceId,
-                        status = profile.status,
-                        batteryLevel = battery.effectiveLevelByte,
-                        bloodType = profile.bloodType.code,
-                        hopCount = 0,
-                        cityCode = profile.cityCode,
-                        medicalFlags = profile.medicalFlags,
-                    )
-                }
-                meshRouter.updateOwnPacket(packet)
-
                 buildStatusSummary(
                     mode = mode,
                     batteryPercent = battery.effectiveLevel,
@@ -273,8 +248,8 @@ class MeshForegroundService : Service() {
 
         val alertIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(EXTRA_WAKE_UP_ALERT, true)
             putExtra(EXTRA_WAKE_UP_SENDER_ID, wakeUpPacket.deviceId)
         }
