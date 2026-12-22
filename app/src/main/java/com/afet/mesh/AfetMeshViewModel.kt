@@ -23,7 +23,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -90,8 +89,7 @@ class AfetMeshViewModel : ViewModel() {
     /** Görevlinin şu an uzaktan düdük çaldırdığı hedef cihazlar. */
     val activeBeepTargets: StateFlow<Set<String>> = meshRouter.activeBeepTargets
 
-    private val _isRescuerScanning = MutableStateFlow(false)
-    val isRescuerScanning: StateFlow<Boolean> = _isRescuerScanning.asStateFlow()
+    val isRescuerScanning: StateFlow<Boolean> = AfetMeshContainer.isRescuerScanning
 
     private val _isTopologyGraphMode = MutableStateFlow(true)
     val isTopologyGraphMode: StateFlow<Boolean> = _isTopologyGraphMode.asStateFlow()
@@ -115,53 +113,6 @@ class AfetMeshViewModel : ViewModel() {
     init {
         batteryController.startMonitoring()
 
-        viewModelScope.launch {
-            combine(
-                batteryController.batteryState,
-                AfetMeshContainer.operatingMode,
-                userPrefs.profileFlow,
-                meshRouter.operationCityCode,
-            ) { battery, mode, profile, opCity ->
-                val isRescuer = mode == OperatingMode.RESCUER
-                bleEngine.updatePowerAndRolePolicy(
-                    isLowBatteryMode = battery.isLowBatteryMode,
-                    isRescuerMode = isRescuer,
-                )
-                meshRouter.setRescuerRole(isRescuer)
-                meshRouter.setSelfishMode(battery.isLowBatteryMode && !isRescuer)
-
-                if (mode == OperatingMode.RESCUER) {
-                    if (_isRescuerScanning.value) {
-                        meshRouter.updateOwnPacket(
-                            MeshPacket(
-                                packetType = MeshPacket.PACKET_TYPE_WAKE_UP,
-                                deviceId = profile.deviceId,
-                                status = MeshPacket.STATUS_SAFE_RELAY_ONLY,
-                                batteryLevel = battery.effectiveLevelByte,
-                                bloodType = profile.bloodType.code,
-                                hopCount = 0,
-                                cityCode = opCity,
-                                medicalFlags = 0,
-                            ),
-                        )
-                    }
-                } else {
-                    meshRouter.updateOwnPacket(
-                        MeshPacket(
-                            packetType = MeshPacket.PACKET_TYPE_VICTIM_DATA,
-                            deviceId = profile.deviceId,
-                            status = profile.status,
-                            batteryLevel = battery.effectiveLevelByte,
-                            bloodType = profile.bloodType.code,
-                            hopCount = 0,
-                            cityCode = profile.cityCode,
-                            medicalFlags = profile.medicalFlags,
-                        ),
-                    )
-                }
-            }.collect {}
-        }
-
         // Aynı şehre (veya Ulusal 0'a) ait WAKE_UP geldiğinde Kazazede Triyaj ekranını aç
         viewModelScope.launch {
             meshRouter.wakeUpEvents.collect {
@@ -173,21 +124,29 @@ class AfetMeshViewModel : ViewModel() {
         }
     }
 
+    fun getSavedRole(): String? = userPrefs.getLastSelectedRole()
+
     fun onPermissionsAndBluetoothReady(context: Context) {
         val currentMode = operatingMode.value
         try {
             when (currentMode) {
-                OperatingMode.RESCUER -> MeshForegroundService.startRescuerMode(context)
-                OperatingMode.VICTIM, OperatingMode.IDLE -> MeshForegroundService.startVictimMode(context)
+                OperatingMode.RESCUER -> if (isRescuerScanning.value) {
+                    MeshForegroundService.startRescuerMode(context)
+                }
+                OperatingMode.VICTIM -> MeshForegroundService.startVictimMode(context)
+                OperatingMode.IDLE -> Unit
             }
         } catch (_: Exception) {
-            meshRouter.start()
+            if (currentMode != OperatingMode.IDLE) {
+                meshRouter.start()
+            }
         }
     }
 
     fun enterVictimMode(context: Context, gateReady: Boolean) {
+        userPrefs.setLastSelectedRole("VICTIM")
+        AfetMeshContainer.setRescuerScanning(false)
         AfetMeshContainer.setOperatingMode(OperatingMode.VICTIM)
-        _isRescuerScanning.value = false
         if (gateReady) {
             try {
                 MeshForegroundService.startVictimMode(context)
@@ -203,7 +162,7 @@ class AfetMeshViewModel : ViewModel() {
         stopTriageCountdownAndAlarm()
         alarmController.stopAll()
         AfetMeshContainer.setOperatingMode(OperatingMode.RESCUER)
-        if (_isRescuerAuthenticated.value && gateReady && _isRescuerScanning.value) {
+        if (_isRescuerAuthenticated.value && gateReady && isRescuerScanning.value) {
             try {
                 MeshForegroundService.startRescuerMode(context)
             } catch (_: Exception) {
@@ -212,12 +171,19 @@ class AfetMeshViewModel : ViewModel() {
         }
     }
 
-    fun returnToModeSelection() {
+    fun returnToModeSelection(context: Context) {
         stopTriageCountdownAndAlarm()
         alarmController.stopAll()
-        _isRescuerScanning.value = false
+        AfetMeshContainer.setRescuerScanning(false)
         meshRouter.stop()
+        meshRouter.updateOwnPacket(null)
+        userPrefs.setLastSelectedRole(null)
         AfetMeshContainer.setOperatingMode(OperatingMode.IDLE)
+        try {
+            MeshForegroundService.stop(context)
+        } catch (_: Exception) {
+            // Servis zaten kapalıysa yoksay
+        }
     }
 
     // --- Görevli Kurumsal Giriş & Operasyon Şehri ---
@@ -228,7 +194,7 @@ class AfetMeshViewModel : ViewModel() {
         operationCityCode: Int,
     ): Boolean {
         val valid = username.trim().equals(RESCUER_USERNAME, ignoreCase = true) &&
-            password == RESCUER_PASSWORD
+                password == RESCUER_PASSWORD
         if (!valid) {
             _rescuerAuthError.value = "Hatalı kullanıcı adı veya şifre. (Yetkili: afad / 1122)"
             return false
@@ -236,6 +202,7 @@ class AfetMeshViewModel : ViewModel() {
         _rescuerAuthError.value = null
         userPrefs.setRescuerOperationCityCode(operationCityCode)
         userPrefs.setRescuerLoggedIn(true)
+        userPrefs.setLastSelectedRole("RESCUER")
         meshRouter.setOperationCityCode(operationCityCode)
         _isRescuerAuthenticated.value = true
         return true
@@ -246,10 +213,11 @@ class AfetMeshViewModel : ViewModel() {
     }
 
     fun logoutRescuer(context: Context) {
-        _isRescuerScanning.value = false
+        AfetMeshContainer.setRescuerScanning(false)
         meshRouter.stop()
         meshRouter.updateOwnPacket(null)
         userPrefs.setRescuerLoggedIn(false)
+        userPrefs.setLastSelectedRole(null)
         _isRescuerAuthenticated.value = false
         _rescuerAuthError.value = null
         try {
@@ -262,7 +230,7 @@ class AfetMeshViewModel : ViewModel() {
     fun setRescuerOperationCity(cityCode: Int) {
         userPrefs.setRescuerOperationCityCode(cityCode)
         meshRouter.setOperationCityCode(cityCode)
-        if (_isRescuerScanning.value) {
+        if (isRescuerScanning.value) {
             startRescuerWakeUpDirect()
         }
     }
@@ -287,10 +255,12 @@ class AfetMeshViewModel : ViewModel() {
         cityCode: Int,
         medicalFlags: Int,
     ) {
-        userPrefs.setFullName(fullName)
-        userPrefs.setBloodType(bloodType)
-        userPrefs.setCityCode(cityCode)
-        userPrefs.setMedicalFlags(medicalFlags)
+        userPrefs.saveProfile(
+            fullName = fullName,
+            bloodType = bloodType,
+            cityCode = cityCode,
+            medicalFlags = medicalFlags,
+        )
 
         _profileSavedBanner.value = true
         profileSavedResetJob?.cancel()
@@ -400,8 +370,8 @@ class AfetMeshViewModel : ViewModel() {
 
     fun toggleRescuerScanning(context: Context, gateReady: Boolean) {
         if (!_isRescuerAuthenticated.value) return
-        val nextActive = !_isRescuerScanning.value
-        _isRescuerScanning.value = nextActive
+        val nextActive = !isRescuerScanning.value
+        AfetMeshContainer.setRescuerScanning(nextActive)
         if (nextActive) {
             AfetMeshContainer.setOperatingMode(OperatingMode.RESCUER)
             startRescuerWakeUpDirect()
@@ -588,7 +558,6 @@ class AfetMeshViewModel : ViewModel() {
 
     override fun onCleared() {
         stopTriageCountdownAndAlarm()
-        alarmController.stopAll()
         simulatorEngine.setAutoTickEnabled(false)
         super.onCleared()
     }

@@ -23,6 +23,7 @@ data class UserProfile(
     val medicalFlags: Int,
     val status: Byte,
     val hasUserSelectedStatus: Boolean,
+    val hasSavedProfile: Boolean = false,
 ) {
     val cityName: String
         get() = CityCatalog.getName(cityCode)
@@ -36,8 +37,8 @@ data class UserProfile(
 
 /**
  * Kullanıcının kalıcı 4 karakterlik `deviceId` bilgisini, Ad-Soyad, Kan Grubu (0..7),
- * Kayıtlı İl Kodu (1..81), 8-bit Hastalık Bitmask'ı, 24 saatlik şehir kontrol zamanını
- * ve Görevli oturum tercihlerini yönetir.
+ * Kayıtlı İl Kodu (1..81), 8-bit Hastalık Bitmask'ı, 24 saatlik şehir kontrol zamanını,
+ * son seçilen çalışma modunu ve Görevli oturum tercihlerini yönetir.
  */
 class UserPrefs(context: Context) {
 
@@ -106,6 +107,30 @@ class UserPrefs(context: Context) {
         refreshFlowLocked()
     }
 
+    /** Tüm profil alanlarını tek seferde kaydeder ve profilin oluşturulduğunu işaretler. */
+    fun saveProfile(
+        fullName: String,
+        bloodType: BloodType,
+        cityCode: Int,
+        medicalFlags: Int,
+    ) = synchronized(lock) {
+        require(cityCode in CityCatalog.MIN_PROVINCE_CODE..CityCatalog.MAX_PROVINCE_CODE) {
+            "Kazazede kayıtlı şehri 1..81 aralığında olmalıdır: $cityCode"
+        }
+        prefs.edit()
+            .putString(KEY_FULL_NAME, fullName.trim())
+            .putInt(KEY_BLOOD_TYPE, bloodType.code.toInt())
+            .putInt(KEY_CITY_CODE, cityCode)
+            .putInt(KEY_MEDICAL_FLAGS, medicalFlags and 0xFF)
+            .putBoolean(KEY_HAS_SAVED_PROFILE, true)
+            .apply()
+        refreshFlowLocked()
+    }
+
+    fun hasSavedProfile(): Boolean = synchronized(lock) {
+        prefs.getBoolean(KEY_HAS_SAVED_PROFILE, false) || getFullName().isNotBlank()
+    }
+
     fun getUserStatus(): Byte = synchronized(lock) {
         val raw = prefs.getInt(KEY_USER_STATUS, MeshPacket.STATUS_SAFE_RELAY_ONLY.toInt()).toByte()
         if (raw == MeshPacket.STATUS_TRAPPED_NEED_HELP) {
@@ -118,7 +143,7 @@ class UserPrefs(context: Context) {
     fun setUserStatus(status: Byte) = synchronized(lock) {
         require(
             status == MeshPacket.STATUS_SAFE_RELAY_ONLY ||
-                status == MeshPacket.STATUS_TRAPPED_NEED_HELP,
+                    status == MeshPacket.STATUS_TRAPPED_NEED_HELP,
         ) {
             "Geçersiz kullanıcı durumu: $status"
         }
@@ -173,6 +198,18 @@ class UserPrefs(context: Context) {
         prefs.edit().putBoolean(KEY_RESCUER_LOGGED_IN, loggedIn).apply()
     }
 
+    fun getLastSelectedRole(): String? = synchronized(lock) {
+        prefs.getString(KEY_LAST_SELECTED_ROLE, null)
+    }
+
+    fun setLastSelectedRole(role: String?) = synchronized(lock) {
+        if (role == null) {
+            prefs.edit().remove(KEY_LAST_SELECTED_ROLE).apply()
+        } else {
+            prefs.edit().putString(KEY_LAST_SELECTED_ROLE, role).apply()
+        }
+    }
+
     private fun loadProfile(): UserProfile = synchronized(lock) {
         val existingId = prefs.getString(KEY_DEVICE_ID, null)
         val deviceId = if (isValidDeviceId(existingId)) {
@@ -190,10 +227,11 @@ class UserPrefs(context: Context) {
         } else {
             CityCatalog.DEFAULT_CITY_CODE
         }
+        val savedName = prefs.getString(KEY_FULL_NAME, "").orEmpty()
 
         UserProfile(
             deviceId = deviceId,
-            fullName = prefs.getString(KEY_FULL_NAME, "").orEmpty(),
+            fullName = savedName,
             bloodType = BloodType.fromCode(rawBlood) ?: DEFAULT_BLOOD_TYPE,
             cityCode = validCity,
             medicalFlags = prefs.getInt(KEY_MEDICAL_FLAGS, 0) and 0xFF,
@@ -203,6 +241,7 @@ class UserPrefs(context: Context) {
                 MeshPacket.STATUS_SAFE_RELAY_ONLY
             },
             hasUserSelectedStatus = prefs.getBoolean(KEY_HAS_SELECTED_STATUS, false),
+            hasSavedProfile = prefs.getBoolean(KEY_HAS_SAVED_PROFILE, false) || savedName.isNotBlank(),
         )
     }
 
@@ -217,11 +256,13 @@ class UserPrefs(context: Context) {
         private const val KEY_BLOOD_TYPE = "blood_type"
         private const val KEY_CITY_CODE = "city_code"
         private const val KEY_MEDICAL_FLAGS = "medical_flags"
+        private const val KEY_HAS_SAVED_PROFILE = "has_saved_profile"
         private const val KEY_USER_STATUS = "user_status"
         private const val KEY_HAS_SELECTED_STATUS = "has_selected_status"
         private const val KEY_LAST_CITY_CHECK_MS = "last_city_check_ms"
         private const val KEY_RESCUER_CITY_CODE = "rescuer_city_code"
         private const val KEY_RESCUER_LOGGED_IN = "rescuer_logged_in"
+        private const val KEY_LAST_SELECTED_ROLE = "last_selected_role"
 
         private val DEFAULT_BLOOD_TYPE = BloodType.A_POSITIVE
         private const val ALPHANUMERIC_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
