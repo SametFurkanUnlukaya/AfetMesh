@@ -99,6 +99,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        AfetMeshContainer.setAppInForeground(true)
+    }
+
+    override fun onStop() {
+        AfetMeshContainer.setAppInForeground(false)
+        super.onStop()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -107,6 +117,8 @@ class MainActivity : ComponentActivity() {
 
     private fun handleWakeUpIntent(intent: Intent?) {
         if (intent?.getBooleanExtra(MeshForegroundService.EXTRA_WAKE_UP_ALERT, false) == true) {
+            intent.removeExtra(MeshForegroundService.EXTRA_WAKE_UP_ALERT)
+            intent.removeExtra(MeshForegroundService.EXTRA_WAKE_UP_SENDER_ID)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                 setShowWhenLocked(true)
                 setTurnScreenOn(true)
@@ -179,9 +191,11 @@ private fun AfetMeshRoot(
 
     LaunchedEffect(wakeUpLaunchSignal) {
         if (wakeUpLaunchSignal) {
-            currentMode = AppMode.VICTIM
-            viewModel.enterVictimMode(context, isGateReady)
-            viewModel.enterEmergencyTriage()
+            if (currentMode != AppMode.RESCUER && victimPhase == VictimUiPhase.STANDBY) {
+                currentMode = AppMode.VICTIM
+                viewModel.enterVictimMode(context, isGateReady)
+                viewModel.enterEmergencyTriage()
+            }
             onConsumeWakeUpLaunchSignal()
         }
     }

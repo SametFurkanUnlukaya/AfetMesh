@@ -71,11 +71,15 @@ enum class MedicalCondition(val bitIndex: Int, val label: String) {
  * - `[15]`     : [firstHopRssi] (signed 1 byte: -127..-1 dBm arası RSSI; hop 0 iken 0)
  * - `[16..19]` : [lastHopRelayId] (paketi en son ileten ara cihazın 4 karakterli US-ASCII ID'si, hop 0 iken "NONE")
  *
+ * `WAKE_UP (0x01)` paketlerinde `[10]` byte'ı farklı anlam taşır:
+ * - `[10]`     : [wakeUpWaveSeq] (`0..255` arası tarama/dalga sıra numarası; görevli her yeni
+ *   tarama başlattığında artırılır, böylece kazazede yeni dalgada 45 sn beklemeden uyanır)
+ *
  * `BEEP_REQUEST (0x03)` paketlerinde bazı alanların anlamı değişir:
- * - `[1..4]`   : İsteği gönderen görevlinin cihaz ID'si
- * - `[5]`      : Komut (1 = düdüğü başlat, 0 = düdüğü durdur)
- * - `[11..14]` : [targetDeviceId] — düdük çalması istenen hedef kazazede cihazı
- * - `[15]`     : Kullanılmaz (0)
+ * - `[1..4]`   : Gönderenin cihaz ID'si (`START`/`STOP` için görevli, `SILENCED` için kazazede)
+ * - `[5]`      : Komut (0 = durdur, 1 = başlat, 2 = kazazede susturdu / SILENCED)
+ * - `[11..14]` : [targetDeviceId] — hedef cihaz ID'si (`START`/`STOP` için kazazede, `SILENCED` için görevli)
+ * - `[15]`     : [beepSessionSeq] — oturum sıra numarası (`0..127`)
  * Aktarım sırasında `[11..15]` asla ezilmez; yalnızca `hopCount` ve `lastHopRelayId` güncellenir.
  */
 data class MeshPacket(
@@ -102,8 +106,18 @@ data class MeshPacket(
         require(isValidAsciiId(deviceId)) {
             "deviceId tam olarak $DEVICE_ID_LENGTH adet yazdırılabilir ASCII karakter olmalıdır: '$deviceId'"
         }
-        require(status == STATUS_SAFE_RELAY_ONLY || status == STATUS_TRAPPED_NEED_HELP) {
-            "Geçersiz status: $status. Beklenen: $STATUS_SAFE_RELAY_ONLY veya $STATUS_TRAPPED_NEED_HELP"
+        if (packetType == PACKET_TYPE_BEEP_REQUEST) {
+            require(
+                status == BEEP_COMMAND_STOP ||
+                    status == BEEP_COMMAND_START ||
+                    status == BEEP_COMMAND_SILENCED,
+            ) {
+                "Geçersiz BEEP status: $status. Beklenen: $BEEP_COMMAND_STOP, $BEEP_COMMAND_START veya $BEEP_COMMAND_SILENCED"
+            }
+        } else {
+            require(status == STATUS_SAFE_RELAY_ONLY || status == STATUS_TRAPPED_NEED_HELP) {
+                "Geçersiz status: $status. Beklenen: $STATUS_SAFE_RELAY_ONLY veya $STATUS_TRAPPED_NEED_HELP"
+            }
         }
         require(batteryLevel in 0..100) {
             "batteryLevel 0..100 aralığında olmalıdır: $batteryLevel"
@@ -123,8 +137,14 @@ data class MeshPacket(
         require(isValidAsciiId(firstHopRelayId)) {
             "firstHopRelayId tam olarak $DEVICE_ID_LENGTH adet yazdırılabilir ASCII karakter olmalıdır: '$firstHopRelayId'"
         }
-        require(firstHopRssi in MIN_SIGNED_RSSI..0) {
-            "firstHopRssi $MIN_SIGNED_RSSI..0 aralığında olmalıdır: $firstHopRssi"
+        if (packetType == PACKET_TYPE_BEEP_REQUEST) {
+            require(firstHopRssi in 0..MAX_BEEP_SESSION_SEQ) {
+                "beepSessionSeq 0..$MAX_BEEP_SESSION_SEQ aralığında olmalıdır: $firstHopRssi"
+            }
+        } else {
+            require(firstHopRssi in MIN_SIGNED_RSSI..0) {
+                "firstHopRssi $MIN_SIGNED_RSSI..0 aralığında olmalıdır: $firstHopRssi"
+            }
         }
         require(isValidAsciiId(lastHopRelayId)) {
             "lastHopRelayId tam olarak $DEVICE_ID_LENGTH adet yazdırılabilir ASCII karakter olmalıdır: '$lastHopRelayId'"
@@ -146,13 +166,29 @@ data class MeshPacket(
     val isBeepRequest: Boolean
         get() = packetType == PACKET_TYPE_BEEP_REQUEST
 
+    /** WAKE_UP paketinin `[10]` byte'ında taşınan dalga sıra numarası (`0..255`). */
+    val wakeUpWaveSeq: Int
+        get() = if (isWakeUp) (medicalFlags and 0xFF) else 0
+
     /** BEEP_REQUEST paketinde düdük çalması istenen hedef cihaz ID'si; diğer paketlerde `null`. */
     val targetDeviceId: String?
         get() = if (isBeepRequest) firstHopRelayId else null
 
-    /** BEEP_REQUEST paketinde `true` = düdüğü başlat, `false` = durdur. */
+    /** BEEP_REQUEST paketinde `true` = düdüğü başlat, `false` = durdur/susturuldu. */
     val isBeepStart: Boolean
         get() = isBeepRequest && status == BEEP_COMMAND_START
+
+    /** BEEP_REQUEST paketinde görevlinin gönderdiği durdurma komutu (`0x00`). */
+    val isBeepStop: Boolean
+        get() = isBeepRequest && status == BEEP_COMMAND_STOP
+
+    /** BEEP_REQUEST paketinde kazazedenin gönderdiği susturma geri bildirimi (`0x02`). */
+    val isBeepSilenced: Boolean
+        get() = isBeepRequest && status == BEEP_COMMAND_SILENCED
+
+    /** BEEP_REQUEST paketinin `[15]` byte'ında taşınan oturum sıra numarası (`0..127`). */
+    val beepSessionSeq: Int
+        get() = if (isBeepRequest) firstHopRssi else 0
 
     val medicalConditions: Set<MedicalCondition>
         get() = MedicalCondition.decodeFlags(medicalFlags)
@@ -247,12 +283,36 @@ data class MeshPacket(
 
         const val BEEP_COMMAND_STOP: Byte = 0x00
         const val BEEP_COMMAND_START: Byte = 0x01
+        const val BEEP_COMMAND_SILENCED: Byte = 0x02
+        const val MAX_BEEP_SESSION_SEQ: Int = 127
+        const val MAX_WAKE_UP_WAVE_SEQ: Int = 255
 
         const val STATUS_SAFE_RELAY_ONLY: Byte = 0x00
         const val STATUS_TRAPPED_NEED_HELP: Byte = 0x01
 
         private fun isValidAsciiId(value: String): Boolean =
             value.length == DEVICE_ID_LENGTH && value.all { it.code in 0x20..0x7E }
+
+        /**
+         * Görevlinin başlattığı yeni tarama dalgasını temsil eden `WAKE_UP (0x01)` paketi oluşturur.
+         * `[10]` byte'ında [waveSeq] (`0..255`) taşınır.
+         */
+        fun wakeUp(
+            rescuerDeviceId: String,
+            cityCode: Int,
+            batteryLevel: Int,
+            bloodType: Byte = 0,
+            waveSeq: Int = 0,
+        ): MeshPacket = MeshPacket(
+            packetType = PACKET_TYPE_WAKE_UP,
+            deviceId = rescuerDeviceId,
+            status = STATUS_SAFE_RELAY_ONLY,
+            batteryLevel = batteryLevel.coerceIn(0, 100).toByte(),
+            bloodType = bloodType,
+            hopCount = 0,
+            cityCode = cityCode,
+            medicalFlags = waveSeq and 0xFF,
+        )
 
         /**
          * Görevlinin seçtiği [targetDeviceId] cihazında uzaktan düdük başlatan/durduran
@@ -264,6 +324,7 @@ data class MeshPacket(
             start: Boolean,
             cityCode: Int,
             batteryLevel: Int,
+            sessionSeq: Int = 0,
         ): MeshPacket = MeshPacket(
             packetType = PACKET_TYPE_BEEP_REQUEST,
             deviceId = rescuerDeviceId,
@@ -274,7 +335,31 @@ data class MeshPacket(
             cityCode = cityCode,
             medicalFlags = 0,
             firstHopRelayId = targetDeviceId,
-            firstHopRssi = 0,
+            firstHopRssi = sessionSeq.coerceIn(0, MAX_BEEP_SESSION_SEQ),
+            lastHopRelayId = NO_RELAY_ID,
+        )
+
+        /**
+         * Kazazede uzaktan düdüğü susturduğunda görevliye iletilecek `BEEP_COMMAND_SILENCED`
+         * geri bildirim paketini oluşturur.
+         */
+        fun beepSilenced(
+            victimDeviceId: String,
+            rescuerDeviceId: String,
+            sessionSeq: Int,
+            cityCode: Int,
+            batteryLevel: Int,
+        ): MeshPacket = MeshPacket(
+            packetType = PACKET_TYPE_BEEP_REQUEST,
+            deviceId = victimDeviceId,
+            status = BEEP_COMMAND_SILENCED,
+            batteryLevel = batteryLevel.coerceIn(0, 100).toByte(),
+            bloodType = 0,
+            hopCount = 0,
+            cityCode = cityCode,
+            medicalFlags = 0,
+            firstHopRelayId = rescuerDeviceId,
+            firstHopRssi = sessionSeq.coerceIn(0, MAX_BEEP_SESSION_SEQ),
             lastHopRelayId = NO_RELAY_ID,
         )
 

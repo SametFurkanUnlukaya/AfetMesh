@@ -613,4 +613,199 @@ class MeshRouterTest {
         assertEquals(-63, broadcasted.firstHopRssi)
         assertEquals("REL2", broadcasted.lastHopRelayId)
     }
+
+    @Test
+    fun `suppressActiveWakeUpWave blocks repeated events while still relaying and resets after 45s quiet`() = runTest {
+        val fakeBle = FakeBleTransport()
+        var nowMs = 10_000L
+        val router = MeshRouter(
+            localDeviceIdProvider = { "SELF" },
+            bleTransport = fakeBle,
+            scope = backgroundScope,
+            localCityCodeProvider = { 34 },
+            clockMs = { nowMs },
+        )
+
+        val emittedEvents = mutableListOf<MeshPacket>()
+        val collectJob = backgroundScope.launch {
+            router.wakeUpEvents.collect { emittedEvents.add(it) }
+        }
+        runCurrent()
+
+        router.onPacketReceived(wakeUpPacket(deviceId = "AFAD", cityCode = 34), rssi = -55, nowMs = nowMs)
+        runCurrent()
+        assertEquals(1, emittedEvents.size)
+
+        // Kullanıcı seçim yaptı -> aktif WAKE_UP dalgasını bastır
+        router.suppressActiveWakeUpWave(nowMs)
+
+        // 15 sn sonra devam eden WAKE_UP yeni event üretmemeli ama relay döngüsünde kalmalı
+        nowMs += 15_000L
+        router.onPacketReceived(wakeUpPacket(deviceId = "AFAD", cityCode = 34), rssi = -55, nowMs = nowMs)
+        runCurrent()
+        assertEquals(1, emittedEvents.size)
+        assertTrue(router.buildActiveBroadcastCycle().any { it.isWakeUp })
+
+        // 45 sn sessizlik sonrası yeni bir operasyon dalgası tekrar tetiklenmeli
+        nowMs += MeshRouter.DEFAULT_WAKE_UP_WAVE_QUIET_MS
+        router.onPacketReceived(wakeUpPacket(deviceId = "AFAD", cityCode = 34), rssi = -55, nowMs = nowMs)
+        runCurrent()
+        assertEquals(2, emittedEvents.size)
+
+        // Demo tetikleyicisi bastırmayı hemen sıfırlamalı
+        router.suppressActiveWakeUpWave(nowMs)
+        router.simulateIncomingWakeUp(senderId = "AFAD", cityCode = 34)
+        runCurrent()
+        assertEquals(3, emittedEvents.size)
+
+        collectJob.cancel()
+    }
+
+    @Test
+    fun `rescuer ignores WAKE_UP packets from another rescuer`() = runTest {
+        val fakeBle = FakeBleTransport()
+        val router = MeshRouter(
+            localDeviceIdProvider = { "RES1" },
+            bleTransport = fakeBle,
+            scope = backgroundScope,
+            localCityCodeProvider = { 34 },
+            clockMs = { 1_000L },
+        )
+        router.setRescuerRole(true)
+        router.setOperationCityCode(34)
+
+        val emittedEvents = mutableListOf<MeshPacket>()
+        val collectJob = backgroundScope.launch {
+            router.wakeUpEvents.collect { emittedEvents.add(it) }
+        }
+        runCurrent()
+
+        router.onPacketReceived(wakeUpPacket(deviceId = "RES2", cityCode = 34), rssi = -50)
+        runCurrent()
+
+        assertFalse(router.isEmergencyMode.value)
+        assertTrue(emittedEvents.isEmpty())
+        assertTrue(router.buildActiveBroadcastCycle().isEmpty())
+
+        collectJob.cancel()
+    }
+
+    @Test
+    fun `trapped to safe relay transition sends SILENCED feedback and suppresses ongoing WAKE_UP`() = runTest {
+        val fakeBle = FakeBleTransport()
+        var nowMs = 5_000L
+        val router = MeshRouter(
+            localDeviceIdProvider = { "V001" },
+            bleTransport = fakeBle,
+            scope = backgroundScope,
+            localCityCodeProvider = { 34 },
+            clockMs = { nowMs },
+        )
+
+        val wakeEvents = mutableListOf<MeshPacket>()
+        val collectJob = backgroundScope.launch {
+            router.wakeUpEvents.collect { wakeEvents.add(it) }
+        }
+        router.start()
+        runCurrent()
+
+        // TRAPPED_SOS -> RELAY_SAFE geçişi simülasyonu
+        router.sendBeepSilenced(rescuerDeviceId = "AFAD", sessionSeq = 7, cityCode = 34, batteryLevel = 68)
+        router.suppressActiveWakeUpWave(nowMs)
+        router.updateOwnPacket(
+            victimPacket(deviceId = "V001", status = MeshPacket.STATUS_SAFE_RELAY_ONLY, cityCode = 34),
+        )
+        runCurrent()
+
+        assertTrue(
+            fakeBle.broadcastedPackets.any {
+                it.isBeepSilenced && it.targetDeviceId == "AFAD" && it.beepSessionSeq == 7
+            },
+        )
+
+        // Devam eden WAKE_UP paketi tekrar triyaj açmamalı
+        nowMs += 15_000L
+        router.onPacketReceived(wakeUpPacket(deviceId = "AFAD", cityCode = 34), rssi = -55, nowMs = nowMs)
+        runCurrent()
+        assertTrue(wakeEvents.isEmpty())
+
+        collectJob.cancel()
+    }
+
+    @Test
+    fun `STANDBY mode scans passively without broadcasting until user selects RELAY_SAFE`() = runTest {
+        val fakeBle = FakeBleTransport()
+        val router = MeshRouter(
+            localDeviceIdProvider = { "V001" },
+            bleTransport = fakeBle,
+            scope = backgroundScope,
+            localCityCodeProvider = { 34 },
+            clockMs = { 1_000L },
+        )
+
+        // STANDBY: ownPacket = null -> tarama açık, yayın yok
+        router.updateOwnPacket(null)
+        router.start()
+        runCurrent()
+        assertTrue(fakeBle.isScanning)
+        assertFalse(fakeBle.isAdvertising)
+        assertTrue(fakeBle.broadcastedPackets.isEmpty())
+
+        // Kullanıcı "GÜVENDEYİM" seçince RELAY_SAFE yayını başlar
+        router.updateOwnPacket(
+            victimPacket(deviceId = "V001", status = MeshPacket.STATUS_SAFE_RELAY_ONLY, cityCode = 34),
+        )
+        runCurrent()
+        assertTrue(fakeBle.isAdvertising)
+        assertEquals("V001", fakeBle.broadcastedPackets.last().deviceId)
+
+        // Tekrar STANDBY (ownPacket = null) yapılınca yayın durur
+        router.updateOwnPacket(null)
+        runCurrent()
+        assertFalse(fakeBle.isAdvertising)
+    }
+
+    @Test
+    fun `new wakeUpWaveSeq wakes victim immediately without waiting 45s or 12s dedup`() = runTest {
+        val fakeBle = FakeBleTransport()
+        var nowMs = 10_000L
+        val router = MeshRouter(
+            localDeviceIdProvider = { "V001" },
+            bleTransport = fakeBle,
+            scope = backgroundScope,
+            localCityCodeProvider = { 34 },
+            clockMs = { nowMs },
+        )
+
+        val wakeEvents = mutableListOf<MeshPacket>()
+        val collectJob = backgroundScope.launch {
+            router.wakeUpEvents.collect { wakeEvents.add(it) }
+        }
+        runCurrent()
+
+        // Dalga 1 gelir -> uyanır
+        val wave1 = MeshPacket.wakeUp("AFAD", cityCode = 34, batteryLevel = 90, waveSeq = 1)
+        router.onPacketReceived(wave1, rssi = -55, nowMs = nowMs)
+        runCurrent()
+        assertEquals(1, wakeEvents.size)
+
+        // Kullanıcı yanıt verdi -> yalnızca dalga 1 bastırıldı
+        router.suppressActiveWakeUpWave(nowMs)
+
+        // 3 sn sonra aynı dalga 1 tekrar gelirse bastırılmalı
+        nowMs += 3_000L
+        router.onPacketReceived(wave1, rssi = -55, nowMs = nowMs)
+        runCurrent()
+        assertEquals(1, wakeEvents.size)
+
+        // 2 sn sonra (toplam sadece 5 sn) görevli yeni tarama başlattı (waveSeq = 2) -> anında uyanmalı!
+        nowMs += 2_000L
+        val wave2 = MeshPacket.wakeUp("AFAD", cityCode = 34, batteryLevel = 90, waveSeq = 2)
+        router.onPacketReceived(wave2, rssi = -55, nowMs = nowMs)
+        runCurrent()
+        assertEquals(2, wakeEvents.size)
+        assertEquals(2, wakeEvents.last().wakeUpWaveSeq)
+
+        collectJob.cancel()
+    }
 }
