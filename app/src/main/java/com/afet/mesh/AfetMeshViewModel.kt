@@ -161,12 +161,14 @@ class AfetMeshViewModel : ViewModel() {
     fun enterRescuerMode(context: Context, gateReady: Boolean) {
         stopTriageCountdownAndAlarm()
         alarmController.stopAll()
+        AfetMeshContainer.cancelWakeUpNotification()
+        AfetMeshContainer.cancelRemoteWhistleNotification()
         AfetMeshContainer.setOperatingMode(OperatingMode.RESCUER)
         if (_isRescuerAuthenticated.value && gateReady && isRescuerScanning.value) {
             try {
                 MeshForegroundService.startRescuerMode(context)
             } catch (_: Exception) {
-                startRescuerWakeUpDirect()
+                meshRouter.start()
             }
         }
     }
@@ -174,7 +176,10 @@ class AfetMeshViewModel : ViewModel() {
     fun returnToModeSelection(context: Context) {
         stopTriageCountdownAndAlarm()
         alarmController.stopAll()
+        AfetMeshContainer.cancelWakeUpNotification()
+        AfetMeshContainer.cancelRemoteWhistleNotification()
         AfetMeshContainer.setRescuerScanning(false)
+        meshRouter.clearBeepRequests()
         meshRouter.stop()
         meshRouter.updateOwnPacket(null)
         userPrefs.setLastSelectedRole(null)
@@ -214,6 +219,7 @@ class AfetMeshViewModel : ViewModel() {
 
     fun logoutRescuer(context: Context) {
         AfetMeshContainer.setRescuerScanning(false)
+        meshRouter.clearBeepRequests()
         meshRouter.stop()
         meshRouter.updateOwnPacket(null)
         userPrefs.setRescuerLoggedIn(false)
@@ -230,9 +236,6 @@ class AfetMeshViewModel : ViewModel() {
     fun setRescuerOperationCity(cityCode: Int) {
         userPrefs.setRescuerOperationCityCode(cityCode)
         meshRouter.setOperationCityCode(cityCode)
-        if (isRescuerScanning.value) {
-            startRescuerWakeUpDirect()
-        }
     }
 
     fun setIncludeGuestCities(include: Boolean) {
@@ -296,6 +299,7 @@ class AfetMeshViewModel : ViewModel() {
         _isTriageAlarmMuted.value = nextMuted
         if (nextMuted) {
             alarmController.stopTriageAlarm()
+            AfetMeshContainer.cancelWakeUpNotification()
         } else if (_victimPhase.value == VictimUiPhase.EMERGENCY_TRIAGE) {
             alarmController.startTriageAlarm(viewModelScope)
         }
@@ -303,7 +307,14 @@ class AfetMeshViewModel : ViewModel() {
 
     fun confirmSafeRelay() {
         stopTriageCountdownAndAlarm()
-        alarmController.stopWhistleBeacon()
+        if (alarmController.whistleMode.value == WhistleMode.REMOTE) {
+            AfetMeshContainer.silenceRemoteWhistleAndNotifyRescuer()
+        } else {
+            alarmController.stopWhistleBeacon()
+        }
+        AfetMeshContainer.cancelWakeUpNotification()
+        AfetMeshContainer.cancelRemoteWhistleNotification()
+        meshRouter.suppressActiveWakeUpWave()
         userPrefs.setUserStatus(MeshPacket.STATUS_SAFE_RELAY_ONLY)
         _victimPhase.value = VictimUiPhase.RELAY_SAFE
         meshRouter.start()
@@ -312,6 +323,8 @@ class AfetMeshViewModel : ViewModel() {
 
     fun confirmTrappedSos() {
         stopTriageCountdownAndAlarm()
+        AfetMeshContainer.cancelWakeUpNotification()
+        meshRouter.suppressActiveWakeUpWave()
         userPrefs.setUserStatus(MeshPacket.STATUS_TRAPPED_NEED_HELP)
         _victimPhase.value = VictimUiPhase.TRAPPED_SOS
         meshRouter.start()
@@ -320,15 +333,23 @@ class AfetMeshViewModel : ViewModel() {
 
     fun returnToStandby() {
         stopTriageCountdownAndAlarm()
-        alarmController.stopAll()
+        if (alarmController.whistleMode.value == WhistleMode.REMOTE) {
+            AfetMeshContainer.silenceRemoteWhistleAndNotifyRescuer()
+        } else {
+            alarmController.stopAll()
+        }
+        AfetMeshContainer.cancelWakeUpNotification()
+        AfetMeshContainer.cancelRemoteWhistleNotification()
+        meshRouter.suppressActiveWakeUpWave()
         userPrefs.resetStatusSelection()
         _victimPhase.value = VictimUiPhase.STANDBY
-        pushCurrentVictimPacket(MeshPacket.STATUS_SAFE_RELAY_ONLY)
+        // STANDBY pasif dinleme modudur; havaya KÖPRÜ paketi yayınlamaz
+        meshRouter.updateOwnPacket(null)
     }
 
     fun toggleWhistleBeacon() {
         if (alarmController.whistleMode.value == WhistleMode.REMOTE) {
-            alarmController.silenceRemoteWhistle()
+            AfetMeshContainer.silenceRemoteWhistleAndNotifyRescuer()
             return
         }
         if (alarmController.whistleMode.value == WhistleMode.OFF) {
@@ -352,12 +373,20 @@ class AfetMeshViewModel : ViewModel() {
     fun sendRemoteBeep(targetDeviceId: String, start: Boolean) {
         if (operatingMode.value != OperatingMode.RESCUER || !_isRescuerAuthenticated.value) return
         val profile = userPrefs.profileFlow.value
+        val targetNode = meshRouter.discoveredNodes.value.firstOrNull { it.deviceId == targetDeviceId }
+        val targetCityCode = targetNode?.cityCode ?: meshRouter.operationCityCode.value
+        val sessionSeq = if (start) {
+            meshRouter.nextBeepSessionSeq(targetDeviceId)
+        } else {
+            meshRouter.currentBeepSessionSeq(targetDeviceId)
+        }
         val packet = MeshPacket.beepRequest(
             rescuerDeviceId = profile.deviceId,
             targetDeviceId = targetDeviceId,
             start = start,
-            cityCode = meshRouter.operationCityCode.value,
+            cityCode = targetCityCode,
             batteryLevel = batteryController.getBatteryPercentage().toInt(),
+            sessionSeq = sessionSeq,
         )
         meshRouter.start()
         meshRouter.sendBeepRequest(packet)
@@ -374,15 +403,17 @@ class AfetMeshViewModel : ViewModel() {
         AfetMeshContainer.setRescuerScanning(nextActive)
         if (nextActive) {
             AfetMeshContainer.setOperatingMode(OperatingMode.RESCUER)
-            startRescuerWakeUpDirect()
             if (gateReady) {
                 try {
                     MeshForegroundService.triggerWakeUp(context)
                 } catch (_: Exception) {
-                    // Doğrudan Router zaten başlatıldı
+                    meshRouter.start()
                 }
+            } else {
+                meshRouter.start()
             }
         } else {
+            meshRouter.clearBeepRequests()
             meshRouter.stop()
             meshRouter.updateOwnPacket(null)
             try {
@@ -504,23 +535,6 @@ class AfetMeshViewModel : ViewModel() {
 
     fun removeSimulatedNode(deviceId: String) {
         simulatorEngine.removeNode(deviceId)
-    }
-
-    private fun startRescuerWakeUpDirect() {
-        val profile = userPrefs.profileFlow.value
-        val opCity = userPrefs.getRescuerOperationCityCode()
-        val wakeUpPacket = MeshPacket(
-            packetType = MeshPacket.PACKET_TYPE_WAKE_UP,
-            deviceId = profile.deviceId,
-            status = MeshPacket.STATUS_SAFE_RELAY_ONLY,
-            batteryLevel = batteryController.getBatteryPercentage(),
-            bloodType = profile.bloodType.code,
-            hopCount = 0,
-            cityCode = opCity,
-            medicalFlags = 0,
-        )
-        meshRouter.updateOwnPacket(wakeUpPacket)
-        meshRouter.start()
     }
 
     private fun pushCurrentVictimPacket(status: Byte) {

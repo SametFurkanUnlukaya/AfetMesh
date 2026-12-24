@@ -11,14 +11,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
-import android.media.AudioAttributes
-import android.media.RingtoneManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
-import android.os.VibrationEffect
-import android.os.Vibrator
-import android.os.VibratorManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -46,6 +41,7 @@ class MeshForegroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var coordinatorJob: Job? = null
     private var wakeUpCollectorJob: Job? = null
+    private var wakeUpCancelJob: Job? = null
     private var remoteWhistleCollectorJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
@@ -69,34 +65,24 @@ class MeshForegroundService : Service() {
                 AfetMeshContainer.meshRouter.stop()
                 AfetMeshContainer.meshRouter.updateOwnPacket(null)
                 AfetMeshContainer.setOperatingMode(OperatingMode.IDLE)
+                cancelNotificationSafely(NOTIFICATION_ID_WAKE_UP_ALERT)
+                cancelNotificationSafely(NOTIFICATION_ID_REMOTE_WHISTLE)
                 stopForegroundSafely()
                 stopSelf()
                 return START_NOT_STICKY
             }
 
-            ACTION_START_RESCUER_MODE -> {
-                AfetMeshContainer.setOperatingMode(OperatingMode.RESCUER)
-                AfetMeshContainer.setRescuerScanning(true)
-                AfetMeshContainer.meshRouter.start()
+            ACTION_SILENCE_REMOTE_WHISTLE -> {
+                AfetMeshContainer.silenceRemoteWhistleAndNotifyRescuer()
+                return START_STICKY
             }
 
+            ACTION_START_RESCUER_MODE,
             ACTION_TRIGGER_WAKE_UP -> {
+                // WAKE_UP paketi ve waveSeq tek merkez olan AfetMeshContainer koordinatöründe üretilir.
                 AfetMeshContainer.setOperatingMode(OperatingMode.RESCUER)
                 AfetMeshContainer.setRescuerScanning(true)
                 AfetMeshContainer.meshRouter.start()
-                val profile = AfetMeshContainer.userPrefs.profileFlow.value
-                val opCity = AfetMeshContainer.userPrefs.getRescuerOperationCityCode()
-                val wakeUpPacket = MeshPacket(
-                    packetType = MeshPacket.PACKET_TYPE_WAKE_UP,
-                    deviceId = profile.deviceId,
-                    status = MeshPacket.STATUS_SAFE_RELAY_ONLY,
-                    batteryLevel = AfetMeshContainer.batteryController.getBatteryPercentage(),
-                    bloodType = profile.bloodType.code,
-                    hopCount = 0,
-                    cityCode = opCity,
-                    medicalFlags = 0,
-                )
-                AfetMeshContainer.meshRouter.updateOwnPacket(wakeUpPacket)
             }
 
             ACTION_START_VICTIM_MODE, null -> {
@@ -113,7 +99,10 @@ class MeshForegroundService : Service() {
     override fun onDestroy() {
         coordinatorJob?.cancel()
         wakeUpCollectorJob?.cancel()
+        wakeUpCancelJob?.cancel()
         remoteWhistleCollectorJob?.cancel()
+        cancelNotificationSafely(NOTIFICATION_ID_WAKE_UP_ALERT)
+        cancelNotificationSafely(NOTIFICATION_ID_REMOTE_WHISTLE)
         AfetMeshContainer.setRescuerScanning(false)
         AfetMeshContainer.alarmController.stopAll()
         AfetMeshContainer.meshRouter.stop()
@@ -156,7 +145,28 @@ class MeshForegroundService : Service() {
             meshRouter.wakeUpEvents.collect { wakeUpPacket ->
                 val isRescuer = AfetMeshContainer.operatingMode.value == OperatingMode.RESCUER
                 if (!isRescuer && !userPrefs.hasUserSelectedStatus()) {
-                    triggerWakeUpAlert(wakeUpPacket)
+                    // Tek ses/titreşim kaynağı EmergencyAlarmController'dır; ön planda UI zaten triyajı açıp alarm çalar.
+                    if (!AfetMeshContainer.isAppInForeground.value) {
+                        AfetMeshContainer.alarmController.startTriageAlarm(AfetMeshContainer.appScope)
+                        triggerWakeUpAlert(wakeUpPacket)
+                    }
+                }
+            }
+        }
+
+        // Kullanıcı durum seçtiğinde veya görevli/bekleme moduna geçtiğinde WAKE_UP bildirimini anında kapat.
+        wakeUpCancelJob?.cancel()
+        wakeUpCancelJob = serviceScope.launch {
+            combine(
+                userPrefs.profileFlow,
+                AfetMeshContainer.operatingMode,
+            ) { profile, mode ->
+                profile.hasUserSelectedStatus ||
+                    mode == OperatingMode.RESCUER ||
+                    mode == OperatingMode.IDLE
+            }.collect { shouldCancel ->
+                if (shouldCancel) {
+                    cancelNotificationSafely(NOTIFICATION_ID_WAKE_UP_ALERT)
                 }
             }
         }
@@ -171,9 +181,10 @@ class MeshForegroundService : Service() {
             combine(
                 alarmController.whistleMode,
                 alarmController.remoteWhistleRescuerId,
-            ) { mode, rescuerId -> mode to rescuerId }
-                .collect { (mode, rescuerId) ->
-                    if (mode == WhistleMode.REMOTE) {
+                AfetMeshContainer.isAppInForeground,
+            ) { mode, rescuerId, inForeground -> Triple(mode, rescuerId, inForeground) }
+                .collect { (mode, rescuerId, inForeground) ->
+                    if (mode == WhistleMode.REMOTE && !inForeground) {
                         showRemoteWhistleNotification(rescuerId ?: "AFAD")
                     } else {
                         cancelNotificationSafely(NOTIFICATION_ID_REMOTE_WHISTLE)
@@ -192,6 +203,15 @@ class MeshForegroundService : Service() {
             openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        val silenceIntent = Intent(this, MeshForegroundService::class.java).apply {
+            action = ACTION_SILENCE_REMOTE_WHISTLE
+        }
+        val silencePendingIntent = PendingIntent.getService(
+            this,
+            REQUEST_CODE_SILENCE_REMOTE_WHISTLE,
+            silenceIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
         val notification = NotificationCompat.Builder(this, CHANNEL_ID_WAKE_UP_ALERT)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle("Kurtarma ekibi yakınınızda!")
@@ -200,8 +220,9 @@ class MeshForegroundService : Service() {
             .setCategory(NotificationCompat.CATEGORY_ALARM)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOnlyAlertOnce(true)
-            .setSilent(true) // Ses zaten düdük olarak çalıyor
+            .setSilent(true) // Ses zaten EmergencyAlarmController tarafından düdük olarak çalıyor
             .setContentIntent(pendingIntent)
+            .addAction(0, "Sustur", silencePendingIntent)
             .build()
         postNotificationIfPermitted(NOTIFICATION_ID_REMOTE_WHISTLE, notification)
     }
@@ -244,8 +265,6 @@ class MeshForegroundService : Service() {
     }
 
     private fun triggerWakeUpAlert(wakeUpPacket: MeshPacket) {
-        triggerEmergencyVibration()
-
         val alertIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                     Intent.FLAG_ACTIVITY_SINGLE_TOP or
@@ -269,33 +288,14 @@ class MeshForegroundService : Service() {
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_ALARM)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setSilent(true) // Ses ve titreşimin tek kaynağı EmergencyAlarmController
+            .setOnlyAlertOnce(true)
             .setAutoCancel(true)
             .setFullScreenIntent(pendingIntent, true)
             .setContentIntent(pendingIntent)
             .build()
 
         postNotificationIfPermitted(NOTIFICATION_ID_WAKE_UP_ALERT, notification)
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun triggerEmergencyVibration() {
-        try {
-            val pattern = longArrayOf(0L, 450L, 200L, 450L, 200L, 700L)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val vibratorManager = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
-                vibratorManager?.defaultVibrator?.vibrate(
-                    VibrationEffect.createWaveform(pattern, -1),
-                )
-            } else {
-                @Suppress("DEPRECATION")
-                val vibrator = getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
-                vibrator?.vibrate(VibrationEffect.createWaveform(pattern, -1))
-            }
-        } catch (_: SecurityException) {
-            // Titreşim izni yoksa sessizce yoksay
-        } catch (_: Exception) {
-            // Donanım hatasında uygulamayı çökertme
-        }
     }
 
     private fun buildStatusNotification(statusLine: String): Notification {
@@ -368,6 +368,13 @@ class MeshForegroundService : Service() {
     private fun createNotificationChannels() {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
 
+        // Eski sesli kanal Android 8+ üzerinde önbelleklendiği için kaldırılır.
+        try {
+            manager.deleteNotificationChannel(LEGACY_CHANNEL_ID_WAKE_UP_ALERT)
+        } catch (_: Exception) {
+            // Yoksay
+        }
+
         val statusChannel = NotificationChannel(
             CHANNEL_ID_MESH_STATUS,
             "AfetMesh Arka Plan Ağı",
@@ -377,23 +384,17 @@ class MeshForegroundService : Service() {
             setShowBadge(false)
         }
 
-        val alarmSound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-        val audioAttributes = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_ALARM)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-            .build()
-
+        // Ses ve titreşim tek kaynak olan EmergencyAlarmController'dan çalınır;
+        // bildirim kanalı yalnızca yüksek öncelikli görünürlük ve FullScreenIntent sağlar.
         val wakeUpChannel = NotificationChannel(
             CHANNEL_ID_WAKE_UP_ALERT,
             "Acil Durum WAKE_UP Uyarısı",
             NotificationManager.IMPORTANCE_HIGH,
         ).apply {
             description = "Kurtarma ekibi WAKE_UP sinyali algılandığında yüksek öncelikli uyarı verir."
-            enableVibration(true)
-            vibrationPattern = longArrayOf(0L, 450L, 200L, 450L, 200L, 700L)
+            enableVibration(false)
+            setSound(null, null)
             lockscreenVisibility = Notification.VISIBILITY_PUBLIC
-            setSound(alarmSound, audioAttributes)
         }
 
         manager.createNotificationChannel(statusChannel)
@@ -436,12 +437,14 @@ class MeshForegroundService : Service() {
         const val ACTION_START_RESCUER_MODE = "com.afet.mesh.action.START_RESCUER_MODE"
         const val ACTION_TRIGGER_WAKE_UP = "com.afet.mesh.action.TRIGGER_WAKE_UP"
         const val ACTION_STOP_SERVICE = "com.afet.mesh.action.STOP_SERVICE"
+        const val ACTION_SILENCE_REMOTE_WHISTLE = "com.afet.mesh.action.SILENCE_REMOTE_WHISTLE"
 
         const val EXTRA_WAKE_UP_ALERT = "extra_wake_up_alert"
         const val EXTRA_WAKE_UP_SENDER_ID = "extra_wake_up_sender_id"
 
         private const val CHANNEL_ID_MESH_STATUS = "afet_mesh_status_channel"
-        private const val CHANNEL_ID_WAKE_UP_ALERT = "afet_mesh_wake_up_channel"
+        private const val LEGACY_CHANNEL_ID_WAKE_UP_ALERT = "afet_mesh_wake_up_channel"
+        private const val CHANNEL_ID_WAKE_UP_ALERT = "afet_mesh_wake_up_channel_v2"
 
         private const val NOTIFICATION_ID_MESH = 1001
         private const val NOTIFICATION_ID_WAKE_UP_ALERT = 1002
@@ -450,6 +453,25 @@ class MeshForegroundService : Service() {
         private const val REQUEST_CODE_OPEN_APP = 10
         private const val REQUEST_CODE_WAKE_UP_ALERT = 11
         private const val REQUEST_CODE_REMOTE_WHISTLE = 12
+        private const val REQUEST_CODE_SILENCE_REMOTE_WHISTLE = 13
+
+        fun cancelWakeUpNotification(context: Context) {
+            try {
+                val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                manager?.cancel(NOTIFICATION_ID_WAKE_UP_ALERT)
+            } catch (_: Exception) {
+                // Yoksay
+            }
+        }
+
+        fun cancelRemoteWhistleNotification(context: Context) {
+            try {
+                val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                manager?.cancel(NOTIFICATION_ID_REMOTE_WHISTLE)
+            } catch (_: Exception) {
+                // Yoksay
+            }
+        }
 
         fun startVictimMode(context: Context) {
             val intent = Intent(context, MeshForegroundService::class.java).apply {

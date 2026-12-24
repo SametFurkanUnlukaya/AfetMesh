@@ -203,7 +203,7 @@ private fun VictimPhaseContent(
             bleState = bleState,
             isWhistleActive = isWhistleActive,
             onToggleWhistle = onToggleWhistle,
-            onReturnToStandby = onReturnToStandby,
+            onConfirmSafeRelay = onConfirmSafeRelay,
             modifier = modifier,
         )
     }
@@ -963,7 +963,7 @@ private fun TrappedAmoledSosScreen(
     bleState: BleEngineState,
     isWhistleActive: Boolean,
     onToggleWhistle: () -> Unit,
-    onReturnToStandby: () -> Unit,
+    onConfirmSafeRelay: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -1092,12 +1092,12 @@ private fun TrappedAmoledSosScreen(
             )
 
             OutlinedButton(
-                onClick = onReturnToStandby,
+                onClick = onConfirmSafeRelay,
                 modifier = Modifier.fillMaxWidth(),
                 border = BorderStroke(1.dp, Color(0xFF404040)),
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFD4D4D4)),
             ) {
-                Text("Güvendeyim / Sinyali Durdur")
+                Text("Güvendeyim (Köprü Moduna Geç)")
             }
         }
     }
@@ -1222,7 +1222,7 @@ private fun RemoteWhistleBanner(
                     color = AfetColors.OledBlack,
                 )
                 Text(
-                    text = "Görevli ${rescuerId ?: ""} telefonunuzu çaldırıyor. Sesinizi duyup yerinizi bulmaya çalışıyorlar. Susturursanız 30 sn tekrar çalmaz.",
+                    text = "Görevli ${rescuerId ?: ""} telefonunuzu çaldırıyor. Sesinizi duyup yerinizi bulmaya çalışıyorlar. Susturursanız görevliye bildirilir ve yeni çağrı gelene kadar tekrar çalmaz.",
                     style = MaterialTheme.typography.bodySmall,
                     color = AfetColors.OledBlack,
                 )

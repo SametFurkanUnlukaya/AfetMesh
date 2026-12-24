@@ -24,10 +24,12 @@ import kotlinx.coroutines.launch
  *
  * @property rescuerDeviceId Komutu gönderen görevlinin cihaz ID'si
  * @property start `true` = düdüğü başlat / süresini uzat, `false` = durdur
+ * @property sessionSeq Oturum sıra numarası (`0..127`)
  */
 data class RemoteBeepCommand(
     val rescuerDeviceId: String,
     val start: Boolean,
+    val sessionSeq: Int = 0,
 )
 
 /**
@@ -46,6 +48,7 @@ class MeshRouter(
     private val staleThresholdMs: Long = DEFAULT_STALE_THRESHOLD_MS,
     private val edgeExpireThresholdMs: Long = DEFAULT_EDGE_EXPIRE_THRESHOLD_MS,
     private val wakeUpRelayDurationMs: Long = DEFAULT_WAKE_UP_RELAY_MS,
+    private val wakeUpWaveQuietMs: Long = DEFAULT_WAKE_UP_WAVE_QUIET_MS,
     private val maxRelayHopCount: Int = MAX_RELAY_HOP_COUNT,
     private val maxCacheSize: Int = DEFAULT_MAX_CACHE_SIZE,
 ) {
@@ -55,6 +58,7 @@ class MeshRouter(
         val packetType: Byte,
         val status: Byte,
         val hopCount: Byte,
+        val wakeUpWaveSeq: Int = 0,
     )
 
     private data class RelaySlotEntry(
@@ -93,10 +97,25 @@ class MeshRouter(
     // Görevlinin kendi gönderdiği düdük istekleri (hedef ID -> paket)
     private val ownBeepRequests = LinkedHashMap<String, BeepBroadcastEntry>()
 
-    // Köprü cihazların başkaları adına aktardığı düdük istekleri (hedef ID -> paket)
+    // Kazazedenin görevliye gönderdiği susturma geri bildirimleri (görevli ID -> paket)
+    private val ownBeepFeedbacks = LinkedHashMap<String, BeepBroadcastEntry>()
+
+    // Görevli tarafı hedef bazlı oturum sıra numarası (1..127)
+    private val beepSessionSeqByTarget = HashMap<String, Int>()
+    private var simulatedBeepSeq: Int = 0
+
+    // Köprü cihazların başkaları adına aktardığı düdük istek/geri bildirimleri
     private val beepRelays = LinkedHashMap<String, BeepBroadcastEntry>()
     private var beepSlotToggle: Boolean = false
     private var beepCursor: Int = 0
+
+    // Aktif WAKE_UP dalgası bastırma durumu (seçim sonrası aynı dalgada tekrar triyaja düşmemek için)
+    private var wakeUpWaveSuppressed: Boolean = false
+    private var lastWakeUpSenderId: String? = null
+    private var lastWakeUpWaveSeq: Int = 0
+    private var suppressedWakeUpSenderId: String? = null
+    private var suppressedWakeUpWaveSeq: Int = 0
+    private var lastWakeUpSeenMs: Long = 0L
 
     private val discoveredMap = LinkedHashMap<String, DiscoveredNode>()
     private val edgeMap = LinkedHashMap<String, MeshEdge>()
@@ -168,26 +187,46 @@ class MeshRouter(
     }
 
     fun stop() {
-        synchronized(lock) {
-            if (!isStarted) return
+        val wasStarted = synchronized(lock) {
+            val previous = isStarted
             isStarted = false
+            previous
         }
         tdmLoopJob?.cancel()
         tdmLoopJob = null
-        synchronized(lock) {
-            ownBeepRequests.clear()
-            beepRelays.clear()
-            publishActiveBeepTargetsLocked()
+        clearBeepRequests()
+        if (!wasStarted) {
+            _activeBroadcastPacket.value = null
+            return
         }
         bleTransport.stopScanning()
         bleTransport.stopAdvertising()
         _activeBroadcastPacket.value = null
     }
 
+    /** Görevlinin ve köprülerin aktif tüm düdük istek/geri bildirim yayınlarını temizler. */
+    fun clearBeepRequests() {
+        synchronized(lock) {
+            ownBeepRequests.clear()
+            ownBeepFeedbacks.clear()
+            beepRelays.clear()
+            beepDedupCache.clear()
+            publishActiveBeepTargetsLocked()
+        }
+    }
+
     fun updateOwnPacket(packet: MeshPacket?) {
         val shouldBroadcastImmediately = synchronized(lock) {
+            val previous = ownPacket
+            if (previous == packet) return@synchronized false
             ownPacket = packet
-            isStarted && (_activeBroadcastPacket.value == null || relayPool.isEmpty() && activeWakeUpRelay == null)
+            if (!isStarted) return@synchronized false
+            if (packet == null) {
+                // Pasif STANDBY'a geçildiğinde veya tarama durdurulduğunda yayını anında güncelle
+                previous != null && _activeBroadcastPacket.value?.deviceId == previous.deviceId
+            } else {
+                _activeBroadcastPacket.value == null || (relayPool.isEmpty() && activeWakeUpRelay == null)
+            }
         }
         if (shouldBroadcastImmediately) {
             advanceBroadcastSlot()
@@ -260,6 +299,10 @@ class MeshRouter(
             val localCity = localCityCodeProvider()
             val opCity = _operationCityCode.value
 
+            val isMatchingRescuerSilenceFeedback = isRescuerRole &&
+                packet.isBeepSilenced &&
+                ownBeepRequests[packet.deviceId]?.packet?.isBeepStart == true
+
             if (!isRescuerRole) {
                 val cityMismatch = packet.cityCode != CityCatalog.NATIONAL_CODE &&
                     localCity != CityCatalog.NATIONAL_CODE &&
@@ -268,7 +311,7 @@ class MeshRouter(
                     _filteredOutCityPacketCount.value = _filteredOutCityPacketCount.value + 1
                     return
                 }
-            } else {
+            } else if (!isMatchingRescuerSilenceFeedback) {
                 val rescuerCityMismatch = opCity != CityCatalog.NATIONAL_CODE &&
                     packet.cityCode != CityCatalog.NATIONAL_CODE &&
                     packet.cityCode != opCity
@@ -277,23 +320,73 @@ class MeshRouter(
                 }
             }
 
-            // Uzaktan düdük isteği: topoloji/triyaj listesine girmez, yalnızca hedefe iletilir
+            // Uzaktan düdük isteği / geri bildirimi: topoloji/triyaj listesine girmez
             if (packet.isBeepRequest) {
-                if (isRescuerRole) return
                 val target = packet.targetDeviceId ?: return
-                if (target == localId) {
+                if (isRescuerRole) {
+                    // Görevli başka görevlinin düdük komutunu yoksayar; yalnızca kendisine dönen SILENCED geri bildirimini işler
+                    if (packet.isBeepSilenced && (target == localId || target == MeshPacket.NO_RELAY_ID)) {
+                        val active = ownBeepRequests[packet.deviceId]
+                        val seqMatches = active != null && (
+                            packet.beepSessionSeq == 0 ||
+                                active.packet.beepSessionSeq == 0 ||
+                                active.packet.beepSessionSeq == packet.beepSessionSeq
+                            )
+                        if (active != null && active.packet.isBeepStart && seqMatches) {
+                            ownBeepRequests.remove(packet.deviceId)
+                            publishActiveBeepTargetsLocked()
+                            if (_activeBroadcastPacket.value?.let {
+                                    it.isBeepRequest && it.targetDeviceId == packet.deviceId
+                                } == true
+                            ) {
+                                needImmediateBroadcast = true
+                            }
+                        }
+                    }
+                    return@synchronized
+                }
+
+                val dedupKey = "${packet.deviceId}>$target:${packet.status}:${packet.beepSessionSeq}"
+                if (packet.isBeepSilenced) {
+                    // Köprü cihazlar susturma geri bildirimini görevliye taşır ve eski START relay'ini temizler
+                    if (target != localId && !isSelfishMode && packet.hopCount < maxRelayHopCount) {
+                        val existingCmd = beepRelays["CMD:${packet.deviceId}"]?.packet
+                        if (existingCmd != null && existingCmd.isBeepStart && (
+                                packet.beepSessionSeq == 0 ||
+                                    existingCmd.beepSessionSeq == 0 ||
+                                    existingCmd.beepSessionSeq == packet.beepSessionSeq
+                                )
+                        ) {
+                            beepRelays.remove("CMD:${packet.deviceId}")
+                        }
+                        val lastSeen = beepDedupCache[dedupKey]
+                        if (lastSeen == null || nowMs - lastSeen >= BEEP_DEDUP_TTL_MS) {
+                            beepDedupCache[dedupKey] = nowMs
+                            prepareRelayPacket(packet, rssi)?.let { relayed ->
+                                beepRelays["ACK:${packet.deviceId}>$target"] = BeepBroadcastEntry(
+                                    packet = relayed,
+                                    createdAtMs = nowMs,
+                                    expiresAtMs = nowMs + BEEP_RELAY_DURATION_MS,
+                                )
+                                if (isStarted && _activeBroadcastPacket.value == null) {
+                                    needImmediateBroadcast = true
+                                }
+                            }
+                        }
+                    }
+                } else if (target == localId) {
                     // Hedef bu cihaz: her alımda komutu ilet (start tekrarları süreyi uzatır)
                     beepToEmit = RemoteBeepCommand(
                         rescuerDeviceId = packet.deviceId,
                         start = packet.isBeepStart,
+                        sessionSeq = packet.beepSessionSeq,
                     )
                 } else if (!isSelfishMode && packet.hopCount < maxRelayHopCount) {
-                    val dedupKey = "${packet.deviceId}>$target:${packet.status}"
                     val lastSeen = beepDedupCache[dedupKey]
                     if (lastSeen == null || nowMs - lastSeen >= BEEP_DEDUP_TTL_MS) {
                         beepDedupCache[dedupKey] = nowMs
                         prepareRelayPacket(packet, rssi)?.let { relayed ->
-                            beepRelays[target] = BeepBroadcastEntry(
+                            beepRelays["CMD:$target"] = BeepBroadcastEntry(
                                 packet = relayed,
                                 createdAtMs = nowMs,
                                 expiresAtMs = nowMs + BEEP_RELAY_DURATION_MS,
@@ -319,12 +412,29 @@ class MeshRouter(
                 updateDiscoveredNodeLocked(packet, rssi, nowMs)
             }
 
-            val wakeUpMatchesRescuerCity = !isRescuerRole ||
-                opCity == CityCatalog.NATIONAL_CODE ||
-                packet.cityCode == CityCatalog.NATIONAL_CODE ||
-                packet.cityCode == opCity
+            // Görevli modundaki cihaz başka bir görevlinin WAKE_UP paketinden etkilenmez
+            if (packet.isWakeUp && isRescuerRole) {
+                return@synchronized
+            }
 
-            if (packet.isWakeUp && wakeUpMatchesRescuerCity) {
+            if (packet.isWakeUp) {
+                val quietExpired = lastWakeUpSeenMs > 0L &&
+                    (nowMs - lastWakeUpSeenMs) >= wakeUpWaveQuietMs
+                val isNewWaveSeq = packet.wakeUpWaveSeq > 0 && (
+                    suppressedWakeUpSenderId != packet.deviceId ||
+                        suppressedWakeUpWaveSeq != packet.wakeUpWaveSeq
+                    )
+                val isDifferentSender = suppressedWakeUpSenderId != null &&
+                    suppressedWakeUpSenderId != packet.deviceId
+
+                if (wakeUpWaveSuppressed && (quietExpired || isNewWaveSeq || isDifferentSender)) {
+                    wakeUpWaveSuppressed = false
+                    suppressedWakeUpSenderId = null
+                    suppressedWakeUpWaveSeq = 0
+                }
+                lastWakeUpSenderId = packet.deviceId
+                lastWakeUpWaveSeq = packet.wakeUpWaveSeq
+                lastWakeUpSeenMs = nowMs
                 _isEmergencyMode.value = true
             }
 
@@ -332,10 +442,10 @@ class MeshRouter(
                 recordDedupLocked(packet, nowMs)
                 val relayed = prepareRelayPacket(packet, rssi)
                 if (packet.isWakeUp) {
-                    if (wakeUpMatchesRescuerCity) {
+                    if (!wakeUpWaveSuppressed) {
                         wakeUpToEmit = packet
                     }
-                    if (relayed != null && !isSelfishMode && wakeUpMatchesRescuerCity) {
+                    if (relayed != null && !isSelfishMode) {
                         activeWakeUpRelay = WakeUpRelayEntry(
                             packet = relayed,
                             expiresAtMs = nowMs + wakeUpRelayDurationMs,
@@ -369,6 +479,43 @@ class MeshRouter(
     }
 
     /**
+     * Hedef bazlı yeni bir uzaktan düdük oturum sıra numarası (`1..127`) üretir.
+     */
+    fun nextBeepSessionSeq(targetDeviceId: String): Int = synchronized(lock) {
+        val next = ((beepSessionSeqByTarget[targetDeviceId] ?: 0) % MeshPacket.MAX_BEEP_SESSION_SEQ) + 1
+        beepSessionSeqByTarget[targetDeviceId] = next
+        next
+    }
+
+    /** Hedef için son üretilen oturum sıra numarasını (`0` = henüz yok) döner. */
+    fun currentBeepSessionSeq(targetDeviceId: String): Int = synchronized(lock) {
+        beepSessionSeqByTarget[targetDeviceId] ?: 0
+    }
+
+    /**
+     * Devam eden `(senderId, waveSeq)` WAKE_UP dalgasının bu cihazda tekrar triyaj açmasını bastırır.
+     * Komşu cihazlara `WAKE_UP` aktarımı (relay) kesintisiz sürer; yeni bir `wakeUpWaveSeq`
+     * geldiğinde veya [wakeUpWaveQuietMs] sessizlik sonrası bastırma otomatik kalkar.
+     */
+    fun suppressActiveWakeUpWave(nowMs: Long = clockMs()) {
+        synchronized(lock) {
+            wakeUpWaveSuppressed = true
+            suppressedWakeUpSenderId = lastWakeUpSenderId
+            suppressedWakeUpWaveSeq = lastWakeUpWaveSeq
+            lastWakeUpSeenMs = maxOf(lastWakeUpSeenMs, nowMs)
+        }
+    }
+
+    fun clearWakeUpWaveSuppression() {
+        synchronized(lock) {
+            wakeUpWaveSuppressed = false
+            suppressedWakeUpSenderId = null
+            suppressedWakeUpWaveSeq = 0
+            lastWakeUpSeenMs = 0L
+        }
+    }
+
+    /**
      * Görevli: seçilen [packet] (BEEP_REQUEST) komutunu yayın döngüsüne koyar.
      * Başlatma komutu görevli durdurana kadar (en fazla [BEEP_SESSION_MAX_MS]) tekrar yayınlanır;
      * durdurma komutu ise [BEEP_STOP_BROADCAST_MS] boyunca yayınlanıp kendiliğinden düşer.
@@ -393,9 +540,47 @@ class MeshRouter(
     }
 
     /**
+     * Kazazede: uzaktan düdüğü susturduğunda ilgili görevliye `BEEP_COMMAND_SILENCED`
+     * geri bildirim paketini [BEEP_STOP_BROADCAST_MS] boyunca yayınlar.
+     */
+    fun sendBeepSilenced(
+        rescuerDeviceId: String,
+        sessionSeq: Int,
+        cityCode: Int = localCityCodeProvider(),
+        batteryLevel: Int = 80,
+    ) {
+        val packet = MeshPacket.beepSilenced(
+            victimDeviceId = localDeviceIdProvider(),
+            rescuerDeviceId = rescuerDeviceId,
+            sessionSeq = sessionSeq,
+            cityCode = cityCode,
+            batteryLevel = batteryLevel,
+        )
+        val shouldBroadcastNow = synchronized(lock) {
+            val now = clockMs()
+            ownBeepFeedbacks[rescuerDeviceId] = BeepBroadcastEntry(
+                packet = packet,
+                createdAtMs = now,
+                expiresAtMs = now + BEEP_STOP_BROADCAST_MS,
+            )
+            beepSlotToggle = false
+            isStarted
+        }
+        if (shouldBroadcastNow) {
+            advanceBroadcastSlot()
+        }
+    }
+
+    /**
      * Tek cihazlı demo: görevliden bu cihaza gelmiş gibi uzaktan düdük komutu enjekte eder.
      */
     fun simulateIncomingBeepRequest(start: Boolean, rescuerId: String = "AFAD") {
+        val seq = synchronized(lock) {
+            if (start) {
+                simulatedBeepSeq = (simulatedBeepSeq % MeshPacket.MAX_BEEP_SESSION_SEQ) + 1
+            }
+            simulatedBeepSeq
+        }
         onPacketReceived(
             packet = MeshPacket.beepRequest(
                 rescuerDeviceId = rescuerId,
@@ -403,6 +588,7 @@ class MeshRouter(
                 start = start,
                 cityCode = localCityCodeProvider(),
                 batteryLevel = 90,
+                sessionSeq = seq,
             ),
             rssi = -60,
         )
@@ -508,10 +694,18 @@ class MeshRouter(
             edgeMap.clear()
             relayPool.clear()
             ownBeepRequests.clear()
+            ownBeepFeedbacks.clear()
             beepRelays.clear()
             beepDedupCache.clear()
+            beepSessionSeqByTarget.clear()
             publishActiveBeepTargetsLocked()
             activeWakeUpRelay = null
+            wakeUpWaveSuppressed = false
+            lastWakeUpSenderId = null
+            lastWakeUpWaveSeq = 0
+            suppressedWakeUpSenderId = null
+            suppressedWakeUpWaveSeq = 0
+            lastWakeUpSeenMs = 0L
             roundRobinCursor = 0
             _discoveredNodes.value = emptyList()
             _meshEdges.value = emptyList()
@@ -531,6 +725,10 @@ class MeshRouter(
     ) {
         synchronized(lock) {
             dedupCache.remove(senderId)
+            wakeUpWaveSuppressed = false
+            suppressedWakeUpSenderId = null
+            suppressedWakeUpWaveSeq = 0
+            lastWakeUpSeenMs = 0L
         }
         onPacketReceived(
             packet = MeshPacket(
@@ -615,6 +813,9 @@ class MeshRouter(
         }
 
         if (packet.packetType != existing.packetType) return true
+        if (packet.isWakeUp && packet.wakeUpWaveSeq > 0 && packet.wakeUpWaveSeq != existing.wakeUpWaveSeq) {
+            return true
+        }
         if (packet.status > existing.status) return true
 
         return false
@@ -626,6 +827,7 @@ class MeshRouter(
             packetType = packet.packetType,
             status = packet.status,
             hopCount = packet.hopCount,
+            wakeUpWaveSeq = packet.wakeUpWaveSeq,
         )
     }
 
@@ -731,14 +933,18 @@ class MeshRouter(
         if (ownRemoved) {
             publishActiveBeepTargetsLocked()
         }
+        ownBeepFeedbacks.values.removeAll { now >= it.expiresAtMs }
         beepRelays.values.removeAll { now >= it.expiresAtMs }
     }
 
     private fun buildBeepCycleLocked(now: Long): List<MeshPacket> {
         pruneExpiredBeepsLocked(now)
-        if (ownBeepRequests.isEmpty() && beepRelays.isEmpty()) return emptyList()
-        val list = ArrayList<MeshPacket>(ownBeepRequests.size + beepRelays.size)
+        if (ownBeepRequests.isEmpty() && ownBeepFeedbacks.isEmpty() && beepRelays.isEmpty()) {
+            return emptyList()
+        }
+        val list = ArrayList<MeshPacket>(ownBeepRequests.size + ownBeepFeedbacks.size + beepRelays.size)
         ownBeepRequests.values.forEach { list.add(it.packet) }
+        ownBeepFeedbacks.values.forEach { list.add(it.packet) }
         if (!isSelfishMode) {
             beepRelays.values.forEach { list.add(it.packet) }
         }
@@ -829,6 +1035,7 @@ class MeshRouter(
         const val DEFAULT_STALE_THRESHOLD_MS: Long = 30_000L
         const val DEFAULT_EDGE_EXPIRE_THRESHOLD_MS: Long = 90_000L
         const val DEFAULT_WAKE_UP_RELAY_MS: Long = 60_000L
+        const val DEFAULT_WAKE_UP_WAVE_QUIET_MS: Long = 45_000L
         const val MAX_RELAY_HOP_COUNT: Int = 8
 
         /** Görevlinin başlattığı bir düdük oturumunun üst sınırı (durdurulmazsa). */

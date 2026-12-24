@@ -9,15 +9,28 @@ import com.afet.mesh.power.CityChangeDetector
 import com.afet.mesh.power.EmergencyAlarmController
 import com.afet.mesh.power.UserPrefs
 import com.afet.mesh.router.MeshRouter
+import com.afet.mesh.service.MeshForegroundService
 import com.afet.mesh.simulator.DisasterSimulatorEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+
+/**
+ * Görevli tarama oturumunun aktiflik ve artan `wakeUpWaveSeq` sıra numarası durumu.
+ */
+private data class RescuerScanSession(
+    val isScanning: Boolean = false,
+    val waveSeq: Int = 0,
+)
 
 /**
  * Uygulama genelindeki çalışma modunu temsil eder.
@@ -37,6 +50,8 @@ object AfetMeshContainer {
 
     @Volatile
     private var initialized = false
+
+    private lateinit var appContext: Context
 
     val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
@@ -64,14 +79,20 @@ object AfetMeshContainer {
     private val _operatingMode = MutableStateFlow(OperatingMode.IDLE)
     val operatingMode: StateFlow<OperatingMode> = _operatingMode.asStateFlow()
 
-    private val _isRescuerScanning = MutableStateFlow(false)
-    val isRescuerScanning: StateFlow<Boolean> = _isRescuerScanning.asStateFlow()
+    private val _rescuerScanSession = MutableStateFlow(RescuerScanSession())
+    val isRescuerScanning: StateFlow<Boolean> = _rescuerScanSession
+        .map { it.isScanning }
+        .stateIn(appScope, SharingStarted.Eagerly, false)
+
+    private val _isAppInForeground = MutableStateFlow(false)
+    val isAppInForeground: StateFlow<Boolean> = _isAppInForeground.asStateFlow()
 
     fun initialize(context: Context) {
         if (initialized) return
         synchronized(lock) {
             if (initialized) return
             val appContext = context.applicationContext
+            this.appContext = appContext
             userPrefs = UserPrefs(appContext)
             batteryController = BatteryController(appContext)
             alarmController = EmergencyAlarmController(appContext)
@@ -111,11 +132,48 @@ object AfetMeshContainer {
             meshRouter.beepEvents.collect { command ->
                 if (_operatingMode.value == OperatingMode.RESCUER) return@collect
                 if (command.start) {
-                    alarmController.startRemoteWhistle(appScope, command.rescuerDeviceId)
+                    alarmController.startRemoteWhistle(
+                        scope = appScope,
+                        rescuerId = command.rescuerDeviceId,
+                        sessionSeq = command.sessionSeq,
+                    )
                 } else {
-                    alarmController.stopRemoteWhistle()
+                    alarmController.stopRemoteWhistle(clearSilenceLock = true)
                 }
             }
+        }
+    }
+
+    /** Uygulama ön plan durumunu günceller (`MainActivity.onStart` / `onStop`). */
+    fun setAppInForeground(inForeground: Boolean) {
+        _isAppInForeground.value = inForeground
+    }
+
+    fun cancelWakeUpNotification() {
+        if (!initialized) return
+        MeshForegroundService.cancelWakeUpNotification(appContext)
+    }
+
+    fun cancelRemoteWhistleNotification() {
+        if (!initialized) return
+        MeshForegroundService.cancelRemoteWhistleNotification(appContext)
+    }
+
+    /**
+     * Kazazede şeritten, bildirimden veya durum değiştirerek uzaktan düdüğü susturduğunda
+     * kullanılan tek merkez metot: sesi durdurur, bildirimi kapatır ve görevliye `SILENCED` gönderir.
+     */
+    fun silenceRemoteWhistleAndNotifyRescuer() {
+        if (!initialized) return
+        val session = alarmController.silenceRemoteWhistle()
+        cancelRemoteWhistleNotification()
+        if (session != null && _operatingMode.value != OperatingMode.RESCUER) {
+            meshRouter.sendBeepSilenced(
+                rescuerDeviceId = session.first,
+                sessionSeq = session.second,
+                cityCode = userPrefs.getCityCode(),
+                batteryLevel = batteryController.getBatteryPercentage().toInt(),
+            )
         }
     }
 
@@ -128,10 +186,10 @@ object AfetMeshContainer {
             combine(
                 batteryController.batteryState,
                 _operatingMode,
-                _isRescuerScanning,
+                _rescuerScanSession,
                 userPrefs.profileFlow,
                 meshRouter.operationCityCode,
-            ) { battery, mode, rescuerScanning, profile, opCity ->
+            ) { battery, mode, scanSession, profile, opCity ->
                 val isRescuer = mode == OperatingMode.RESCUER
                 bleEngine.updatePowerAndRolePolicy(
                     isLowBatteryMode = battery.isLowBatteryMode,
@@ -142,17 +200,14 @@ object AfetMeshContainer {
 
                 when (mode) {
                     OperatingMode.RESCUER -> {
-                        if (rescuerScanning) {
+                        if (scanSession.isScanning) {
                             meshRouter.updateOwnPacket(
-                                MeshPacket(
-                                    packetType = MeshPacket.PACKET_TYPE_WAKE_UP,
-                                    deviceId = profile.deviceId,
-                                    status = MeshPacket.STATUS_SAFE_RELAY_ONLY,
-                                    batteryLevel = battery.effectiveLevelByte,
-                                    bloodType = profile.bloodType.code,
-                                    hopCount = 0,
+                                MeshPacket.wakeUp(
+                                    rescuerDeviceId = profile.deviceId,
                                     cityCode = opCity,
-                                    medicalFlags = 0,
+                                    batteryLevel = battery.effectiveLevel,
+                                    bloodType = profile.bloodType.code,
+                                    waveSeq = scanSession.waveSeq,
                                 ),
                             )
                         } else {
@@ -161,18 +216,24 @@ object AfetMeshContainer {
                     }
 
                     OperatingMode.VICTIM -> {
-                        meshRouter.updateOwnPacket(
-                            MeshPacket(
-                                packetType = MeshPacket.PACKET_TYPE_VICTIM_DATA,
-                                deviceId = profile.deviceId,
-                                status = profile.status,
-                                batteryLevel = battery.effectiveLevelByte,
-                                bloodType = profile.bloodType.code,
-                                hopCount = 0,
-                                cityCode = profile.cityCode,
-                                medicalFlags = profile.medicalFlags,
-                            ),
-                        )
+                        // STANDBY (hasUserSelectedStatus == false) iken pasif dinleme yapılır;
+                        // henüz uyanmamış telefon görevli ekranında "KÖPRÜ" olarak görünmez.
+                        if (profile.hasUserSelectedStatus) {
+                            meshRouter.updateOwnPacket(
+                                MeshPacket(
+                                    packetType = MeshPacket.PACKET_TYPE_VICTIM_DATA,
+                                    deviceId = profile.deviceId,
+                                    status = profile.status,
+                                    batteryLevel = battery.effectiveLevelByte,
+                                    bloodType = profile.bloodType.code,
+                                    hopCount = 0,
+                                    cityCode = profile.cityCode,
+                                    medicalFlags = profile.medicalFlags,
+                                ),
+                            )
+                        } else {
+                            meshRouter.updateOwnPacket(null)
+                        }
                     }
 
                     OperatingMode.IDLE -> {
@@ -184,7 +245,16 @@ object AfetMeshContainer {
     }
 
     fun setRescuerScanning(scanning: Boolean) {
-        _isRescuerScanning.value = scanning
+        _rescuerScanSession.update { current ->
+            if (current.isScanning == scanning) {
+                current
+            } else if (scanning) {
+                val nextSeq = (current.waveSeq % MeshPacket.MAX_WAKE_UP_WAVE_SEQ) + 1
+                RescuerScanSession(isScanning = true, waveSeq = nextSeq)
+            } else {
+                current.copy(isScanning = false)
+            }
+        }
     }
 
     fun setOperatingMode(mode: OperatingMode) {

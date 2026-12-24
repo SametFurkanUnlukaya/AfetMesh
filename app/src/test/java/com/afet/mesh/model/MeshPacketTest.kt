@@ -376,4 +376,26 @@ class MeshPacketTest {
         assertEquals(6, CityCatalog.findNearestCity(39.93, 32.85).plateCode)
         assertEquals(25, CityCatalog.findNearestCity(39.90, 41.27).plateCode)
     }
+
+    @Test
+    fun `WAKE_UP factory encodes high wakeUpWaveSeq without sign extension and preserves across hops`() {
+        val wakeUp = MeshPacket.wakeUp(
+            rescuerDeviceId = "AFAD",
+            cityCode = 34,
+            batteryLevel = 88,
+            bloodType = BloodType.O_POSITIVE.code,
+            waveSeq = 200,
+        )
+        val encoded = wakeUp.toByteArray()
+        assertEquals(20, encoded.size)
+
+        val decoded = MeshPacket.fromByteArray(encoded)
+        assertEquals(wakeUp, decoded)
+        assertTrue(decoded.isWakeUp)
+        assertEquals(200, decoded.wakeUpWaveSeq)
+
+        val hop1 = decoded.nextHop("R101", -67)!!
+        assertEquals(200, hop1.wakeUpWaveSeq)
+        assertEquals(200, MeshPacket.fromByteArray(hop1.toByteArray()).wakeUpWaveSeq)
+    }
 }

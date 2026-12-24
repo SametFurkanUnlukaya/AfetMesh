@@ -3,12 +3,15 @@ package com.afet.mesh.router
 import com.afet.mesh.ble.BleEngineState
 import com.afet.mesh.ble.BleTransport
 import com.afet.mesh.model.MeshPacket
+import com.afet.mesh.power.RemoteWhistleSessionGuard
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -37,14 +40,19 @@ class RemoteBeepTest {
         override fun shutdown() = Unit
     }
 
-    private fun beep(target: String, start: Boolean = true, cityCode: Int = 34) =
-        MeshPacket.beepRequest(
-            rescuerDeviceId = "RESC",
-            targetDeviceId = target,
-            start = start,
-            cityCode = cityCode,
-            batteryLevel = 80,
-        )
+    private fun beep(
+        target: String,
+        start: Boolean = true,
+        cityCode: Int = 34,
+        sessionSeq: Int = 0,
+    ) = MeshPacket.beepRequest(
+        rescuerDeviceId = "RESC",
+        targetDeviceId = target,
+        start = start,
+        cityCode = cityCode,
+        batteryLevel = 80,
+        sessionSeq = sessionSeq,
+    )
 
     @Test
     fun `beep packet encodes target and survives multi-hop relays`() {
@@ -158,5 +166,187 @@ class RemoteBeepTest {
 
         selfish.onPacketReceived(beep("K912"), rssi = -70)
         assertFalse(selfishBle.broadcastedPackets.any { it.isBeepRequest })
+    }
+
+    @Test
+    fun `beep silenced packet encodes sessionSeq and survives multi-hop relays`() {
+        val silenced = MeshPacket.beepSilenced(
+            victimDeviceId = "K912",
+            rescuerDeviceId = "RESC",
+            sessionSeq = 42,
+            cityCode = 34,
+            batteryLevel = 65,
+        )
+        val decoded = MeshPacket.fromByteArray(silenced.toByteArray())
+        assertEquals(silenced, decoded)
+        assertTrue(decoded.isBeepSilenced)
+        assertFalse(decoded.isBeepStart)
+        assertEquals("RESC", decoded.targetDeviceId)
+        assertEquals(42, decoded.beepSessionSeq)
+
+        val hop2 = decoded.nextHop("R290", -74)!!.nextHop("R771", -66)!!
+        assertTrue(hop2.isBeepSilenced)
+        assertEquals("RESC", hop2.targetDeviceId)
+        assertEquals(42, hop2.beepSessionSeq)
+        assertEquals(2, hop2.hopCount.toInt())
+        assertEquals("R771", hop2.lastHopRelayId)
+    }
+
+    @Test
+    fun `rescuer clears active beep target only when SILENCED sessionSeq matches`() = runTest {
+        val fakeBle = FakeBleTransport()
+        val router = MeshRouter(
+            localDeviceIdProvider = { "RESC" },
+            bleTransport = fakeBle,
+            scope = backgroundScope,
+            clockMs = { 1_000L },
+        )
+        router.setRescuerRole(true)
+        router.setOperationCityCode(34)
+        router.start()
+
+        val seq1 = router.nextBeepSessionSeq("K912")
+        router.sendBeepRequest(beep("K912", start = true, sessionSeq = seq1))
+        assertEquals(setOf("K912"), router.activeBeepTargets.value)
+
+        // Gecikmiş eski/farklı oturum SILENCED paketi aktif yeni oturumu kapatmamalı
+        val seq2 = router.nextBeepSessionSeq("K912")
+        router.sendBeepRequest(beep("K912", start = true, sessionSeq = seq2))
+        router.onPacketReceived(
+            MeshPacket.beepSilenced(
+                victimDeviceId = "K912",
+                rescuerDeviceId = "RESC",
+                sessionSeq = seq1,
+                cityCode = 34,
+                batteryLevel = 70,
+            ),
+            rssi = -62,
+        )
+        assertEquals(setOf("K912"), router.activeBeepTargets.value)
+
+        // Eşleşen seq2 ile gelen SILENCED paketi aktif hedefi temizlemeli (misafir şehir dahil)
+        router.onPacketReceived(
+            MeshPacket.beepSilenced(
+                victimDeviceId = "K912",
+                rescuerDeviceId = "RESC",
+                sessionSeq = seq2,
+                cityCode = 61,
+                batteryLevel = 70,
+            ),
+            rssi = -62,
+        )
+        assertTrue(router.activeBeepTargets.value.isEmpty())
+    }
+
+    @Test
+    fun `bridge relays quick START STOP START with new sessionSeq and clears old START on SILENCED`() = runTest {
+        val bridgeBle = FakeBleTransport()
+        var nowMs = 1_000L
+        val bridge = MeshRouter(
+            localDeviceIdProvider = { "R290" },
+            bleTransport = bridgeBle,
+            scope = backgroundScope,
+            localCityCodeProvider = { 34 },
+            clockMs = { nowMs },
+        )
+        bridge.start()
+        bridgeBle.broadcastedPackets.clear()
+
+        // Hızlı START(1) -> STOP(1) -> START(2) 4sn dedup penceresinde bile aktarılmalı
+        bridge.onPacketReceived(beep("K912", start = true, sessionSeq = 1), rssi = -70)
+        nowMs += 500L
+        bridge.onPacketReceived(beep("K912", start = false, sessionSeq = 1), rssi = -70)
+        nowMs += 500L
+        bridge.onPacketReceived(beep("K912", start = true, sessionSeq = 2), rssi = -70)
+
+        // Bir sonraki TDM slotunu ilerleterek kuyruktaki START(2)'nin yayınlandığını doğrula
+        nowMs += MeshRouter.DEFAULT_RELAY_SLOT_MS
+        advanceTimeBy(MeshRouter.DEFAULT_RELAY_SLOT_MS)
+        runCurrent()
+
+        val relayedStarts = bridgeBle.broadcastedPackets.filter { it.isBeepStart }
+        assertTrue(relayedStarts.any { it.beepSessionSeq == 2 })
+
+        // SILENCED(2) gelince köprü onu aktarmalı ve eski START(2) relay'ini temizlemeli
+        nowMs += 500L
+        bridgeBle.broadcastedPackets.clear()
+        bridge.onPacketReceived(
+            MeshPacket.beepSilenced(
+                victimDeviceId = "K912",
+                rescuerDeviceId = "RESC",
+                sessionSeq = 2,
+                cityCode = 34,
+                batteryLevel = 60,
+            ),
+            rssi = -68,
+        )
+        nowMs += MeshRouter.DEFAULT_RELAY_SLOT_MS
+        advanceTimeBy(MeshRouter.DEFAULT_RELAY_SLOT_MS)
+        runCurrent()
+
+        assertTrue(bridgeBle.broadcastedPackets.any { it.isBeepSilenced && it.beepSessionSeq == 2 })
+        assertFalse(bridgeBle.broadcastedPackets.any { it.isBeepStart })
+        assertTrue(bridge.buildActiveBroadcastCycle().isEmpty())
+    }
+
+    @Test
+    fun `session guard blocks same silenced session but allows new sessionSeq or post-stop start`() {
+        val guard = RemoteWhistleSessionGuard(silenceDurationMs = 30_000L)
+
+        // Oturum 1 susturuldu: aynı (RESC, 1) engellenmeli
+        guard.recordSilence(rescuerId = "RESC", sessionSeq = 1, nowMs = 1_000L)
+        assertFalse(guard.shouldAllowStart(rescuerId = "RESC", sessionSeq = 1, nowMs = 5_000L))
+
+        // Farklı görevli engellenmemeli
+        assertTrue(guard.shouldAllowStart(rescuerId = "AFD2", sessionSeq = 1, nowMs = 5_000L))
+
+        // Aynı görevli yeni sessionSeq=2 gönderdiğinde beklemeden çalmalı
+        assertTrue(guard.shouldAllowStart(rescuerId = "RESC", sessionSeq = 2, nowMs = 5_000L))
+
+        // Görevli STOP gönderdiğinde kilit hemen temizlenmeli
+        guard.recordSilence(rescuerId = "RESC", sessionSeq = 3, nowMs = 10_000L)
+        assertFalse(guard.shouldAllowStart(rescuerId = "RESC", sessionSeq = 3, nowMs = 12_000L))
+        guard.clearOnRescuerStop()
+        assertTrue(guard.shouldAllowStart(rescuerId = "RESC", sessionSeq = 3, nowMs = 12_000L))
+    }
+
+    @Test
+    fun `rescuer ignores another rescuer beep request and clears active targets on logout stop`() = runTest {
+        val fakeBle = FakeBleTransport()
+        val router = MeshRouter(
+            localDeviceIdProvider = { "RESC" },
+            bleTransport = fakeBle,
+            scope = backgroundScope,
+            clockMs = { 1_000L },
+        )
+        router.setRescuerRole(true)
+        router.setOperationCityCode(34)
+        val received = mutableListOf<RemoteBeepCommand>()
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            router.beepEvents.collect { received.add(it) }
+        }
+        router.start()
+
+        // Başka görevlinin düdük komutu bu görevlide çalmamalı
+        router.onPacketReceived(
+            MeshPacket.beepRequest(
+                rescuerDeviceId = "OTHR",
+                targetDeviceId = "RESC",
+                start = true,
+                cityCode = 34,
+                batteryLevel = 80,
+                sessionSeq = 5,
+            ),
+            rssi = -55,
+        )
+        assertTrue(received.isEmpty())
+
+        // Aktif düdük isteği logout / stop sonrası temizlenmeli
+        val seq = router.nextBeepSessionSeq("K912")
+        router.sendBeepRequest(beep("K912", start = true, sessionSeq = seq))
+        assertEquals(setOf("K912"), router.activeBeepTargets.value)
+        router.clearBeepRequests()
+        router.stop()
+        assertTrue(router.activeBeepTargets.value.isEmpty())
     }
 }
